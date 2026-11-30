@@ -131,9 +131,14 @@ function extractHtml_(msgId, payload) {
   if (!data) return '';
   // 進階服務有時給 base64url 字串、有時直接給位元組陣列，兩種都處理
   const bytes = typeof data === 'string' ? Utilities.base64DecodeWebSafe(padBase64_(data)) : data;
+  const blob = Utilities.newBlob(bytes);
+  // 實測（2026/12/01）：信件標示 Big5，但 Gmail API 給的內容已經轉成 UTF-8；
+  // 照標示用 Big5 解會變亂碼。所以先試 UTF-8，有無效字元（�）才改用信件標示的編碼。
+  const utf8 = blob.getDataAsString('UTF-8');
+  if (utf8.indexOf('�') < 0) return utf8;
   const contentType = headerValue_(part.headers || [], 'Content-Type');
   const charset = (contentType.match(/charset="?([\w.:-]+)"?/i) || [])[1] || 'UTF-8';
-  return Utilities.newBlob(bytes).getDataAsString(charset);
+  return blob.getDataAsString(charset);
 }
 
 function findPart_(part, mimeType) {
