@@ -98,6 +98,17 @@ input { font: inherit; color: inherit; font-size: 16px; }
 .txn .amt small { display: block; font-size: 13px; font-weight: 400; }
 
 /* 設定 */
+.card-title { font-size: 16px; margin-bottom: 4px; }
+.rule-form { display: grid; grid-template-columns: 1fr auto; gap: 8px; margin-top: 12px; }
+.rule-form select { grid-column: 1; }
+.rule-form .btn { grid-column: 2; grid-row: 1 / span 2; height: auto; }
+.rule-list { list-style: none; margin-top: 10px; }
+.rule-list li { display: flex; align-items: center; gap: 8px; padding: 8px 2px; border-bottom: 1px solid var(--surface2); }
+.rule-list li:last-child { border-bottom: 0; }
+.rule-list .kw { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+.rule-list .arrow { color: var(--muted); }
+.check { display: flex; align-items: flex-start; gap: 8px; margin: 10px 4px 0; font-size: 15px; }
+.check input { width: 20px; height: 20px; margin-top: 1px; accent-color: var(--accent); flex: none; }
 .acct { display: flex; align-items: center; gap: 12px; }
 .acct img { width: 48px; height: 48px; border-radius: 50%; background: var(--surface2); }
 .acct .name { font-weight: 600; }
@@ -215,7 +226,21 @@ input { font: inherit; color: inherit; font-size: 16px; }
     <div class="card">
       <button id="logout-btn" class="btn btn-danger" style="width:100%">登出</button>
     </div>
-    <div class="card note">分類規則管理、匯出本月 CSV／xlsx 會在之後的階段加入。</div>
+    <div class="card">
+      <h3 class="card-title">分類規則</h3>
+      <p class="note">店名包含關鍵字，就自動歸到指定分類。Gmail 匯入時套用，優先於預設規則。</p>
+      <form id="rule-form" class="rule-form" autocomplete="off">
+        <input id="rule-keyword" class="input" placeholder="店名關鍵字，例：摩斯" maxlength="40" aria-label="店名關鍵字">
+        <select id="rule-cat" class="input" aria-label="分類"></select>
+        <button class="btn btn-solid" type="submit">新增</button>
+      </form>
+      <ul id="rule-list" class="rule-list"></ul>
+    </div>
+    <div class="card">
+      <h3 class="card-title">匯出</h3>
+      <button id="export-csv" class="btn" style="width:100%;margin-top:6px">匯出本月 CSV</button>
+      <p class="note" style="margin-top:8px">Excel、Numbers 都能直接打開。要匯出別的月份，先在首頁切換月份。</p>
+    </div>
     <p class="note" style="text-align:center;margin-top:16px">版本 <span id="app-version"></span></p>
   </section>
 
@@ -266,6 +291,7 @@ input { font: inherit; color: inherit; font-size: 16px; }
     <label class="field"><span>店名</span><input id="edit-merchant" class="input" maxlength="60" autocomplete="off"></label>
     <p id="edit-raw" class="note" style="margin:4px 4px 0;white-space:pre-line"></p>
     <div class="field"><span>分類</span><div id="edit-cats" class="cat-grid"></div></div>
+    <label id="edit-rule-wrap" class="check"><input type="checkbox" id="edit-rule"><span>以後「<span id="edit-rule-name"></span>」都歸這類（這個月同一家店也一起改）</span></label>
     <label class="field"><span>備註</span><input id="edit-note" class="input" maxlength="100" autocomplete="off"></label>
     <div class="sheet-actions">
       <button id="edit-del" class="btn btn-danger">刪除</button>
@@ -306,7 +332,7 @@ const firebaseConfig = {
   appId: '1:833479142427:web:1d2bb46bbb4e5093065cbe',
 };
 
-const APP_VERSION = '1.0.0';
+const APP_VERSION = '1.1.0';
 const TZ = 'Asia/Taipei';
 
 const CATEGORIES = [
@@ -399,6 +425,8 @@ const state = {
   view: 'home',
   filterCat: null,
   pendingError: '',
+  rules: [],
+  rulesUnsub: null,
 };
 let auth, db, chart;
 let chartEmpty = true;
@@ -451,6 +479,7 @@ function start() {
 
   onAuthStateChanged(auth, (user) => {
     stopListening();
+    stopRules();
     state.loaded = false;
     state.txns = [];
     if (!user) {
@@ -490,6 +519,7 @@ function denyAccess() {
   const email = state.user?.email || '';
   state.pendingError = `這個帳號${email ? `（${email}）` : ''}沒有使用權限。\n請改用授權的 Google 帳號登入。`;
   stopListening();
+  stopRules();
   signOut(auth);
 }
 
@@ -527,6 +557,7 @@ function listenMonth() {
     if (!state.loaded) {
       state.loaded = true;
       showScreen('app');
+      if (!state.rulesUnsub) listenRules();
     }
     render();
   }, (err) => {
@@ -555,10 +586,99 @@ function normalize(id, t) {
   };
 }
 
+// ===== 分類規則（Gmail 匯入時套用；SPEC 第 7 節）=====
+const rulesRef = () => ref(db, `users/${state.user.uid}/rules`);
+const isMasked = (name) => /[＊*]/.test(name);
+
+function listenRules() {
+  stopRules();
+  state.rulesUnsub = onValue(rulesRef(), (snap) => {
+    const list = [];
+    snap.forEach((child) => {
+      const r = child.val() || {};
+      if (r.keyword) list.push({ id: child.key, keyword: String(r.keyword), category: String(r.category || '其他') });
+    });
+    list.sort((a, b) => a.keyword.localeCompare(b.keyword, 'zh-Hant'));
+    state.rules = list;
+    renderRules();
+  }, (err) => console.error('Rules read error:', err));
+}
+
+function stopRules() {
+  if (state.rulesUnsub) {
+    state.rulesUnsub();
+    state.rulesUnsub = null;
+  }
+  state.rules = [];
+}
+
+function renderRules() {
+  $('#rule-list').innerHTML = state.rules.length
+    ? state.rules.map((r) => `<li>
+        <span class="kw">${esc(r.keyword)}</span><span class="arrow">→</span>
+        <span>${catOf(r.category).emoji} ${esc(r.category)}</span>
+        <button type="button" class="icon-btn" data-del-rule="${esc(r.id)}" aria-label="刪除規則：${esc(r.keyword)}">✕</button>
+      </li>`).join('')
+    : '<li class="note">還沒有自訂規則</li>';
+}
+
+/** 同一個關鍵字（不分大小寫）已經有規則就改分類，沒有就新增 */
+function upsertRule(keyword, category) {
+  const kw = keyword.trim().slice(0, 40);
+  const existing = state.rules.find((r) => r.keyword.toLowerCase() === kw.toLowerCase());
+  const fail = (err) => toast('規則存檔失敗：' + (err.code || err.message));
+  if (existing) {
+    update(ref(db, `users/${state.user.uid}/rules/${existing.id}`), { category }).catch(fail);
+    return 'updated';
+  }
+  set(push(rulesRef()), { keyword: kw, category, createdAt: serverTimestamp() }).catch(fail);
+  return 'added';
+}
+
+/** 編輯畫面的「以後這家店都歸這類」：只給銀行／Apple Pay 來的、店名沒被遮的交易 */
+const ruleKeywordFor = (t) => (t.source !== 'manual' && t.merchantRaw && !isMasked(t.merchantRaw) ? t.merchantRaw : '');
+
+// ===== 匯出 CSV =====
+function csvCell(v) {
+  if (typeof v === 'number') return String(v);
+  let s = String(v ?? '');
+  if (/^[=+\-@\t\r]/.test(s)) s = "'" + s; // 避免 Excel 把店名當公式執行
+  return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+}
+
+async function exportCsv() {
+  const items = [...state.txns].sort((a, b) => a.date.localeCompare(b.date));
+  if (!items.length) { toast('這個月沒有交易可以匯出'); return; }
+  const header = ['日期', '時間', '店名', '原始店名', '分類', '金額', '付款方式', '來源', '商店類型', '交易類型', '備註'];
+  const rows = items.map((t) => [t.date.slice(0, 10), t.date.slice(11, 16), t.merchant, t.merchantRaw, t.category, t.amount, cardLabel(t.card), srcOf(t.source).label, t.storeType, t.txnType, t.note]);
+  const csv = '﻿' + [header, ...rows].map((r) => r.map(csvCell).join(',')).join('\r\n') + '\r\n';
+  const name = `spend-log-${state.ym}.csv`;
+  const file = new File([csv], name, { type: 'text/csv' });
+  const touch = matchMedia('(pointer: coarse)').matches;
+  if (touch && navigator.canShare && navigator.canShare({ files: [file] })) {
+    try {
+      await navigator.share({ files: [file], title: name });
+    } catch (err) {
+      if (err.name !== 'AbortError') toast('匯出失敗：' + err.message);
+    }
+    return;
+  }
+  const url = URL.createObjectURL(file);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = name;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 2000);
+  toast(`已匯出 ${items.length} 筆`);
+}
+
 // ===== 畫面 =====
 function render() {
   $('#m-label').textContent = state.ym.replace('-', '/');
   $('#m-next').disabled = state.ym >= ymOf(taipeiNow());
+  $('#export-csv').textContent = `匯出 ${state.ym.replace('-', '/')} CSV`;
   renderHome();
   renderList();
 }
@@ -810,6 +930,10 @@ function openEdit(id) {
   $('#edit-raw').hidden = !raw.length;
   $('#edit-cats').innerHTML = catGridHTML(editing.newCat);
   $('#edit-note').value = t.note;
+  const ruleKw = ruleKeywordFor(t);
+  $('#edit-rule').checked = false;
+  $('#edit-rule-wrap').hidden = !ruleKw;
+  $('#edit-rule-name').textContent = ruleKw;
   openOverlay('#ov-edit');
 }
 
@@ -836,8 +960,21 @@ $('#edit-save').addEventListener('click', () => {
     Object.assign(patch, { amount, date, card: editing.newCard });
   }
   update(txnRef(editing.id), patch).catch((err) => toast('更新失敗：' + (err.code || err.message)));
+
+  let msg = '已更新';
+  const ruleKw = $('#edit-rule').checked ? ruleKeywordFor(editing) : '';
+  if (ruleKw) {
+    upsertRule(ruleKw, patch.category);
+    const kw = ruleKw.toLowerCase();
+    const others = state.txns.filter((x) => x.id !== editing.id && x.merchantRaw.toLowerCase().includes(kw) && x.category !== patch.category);
+    if (others.length) {
+      update(txnsRef(), Object.fromEntries(others.map((x) => [`${x.id}/category`, patch.category])))
+        .catch((err) => toast('同店交易更新失敗：' + (err.code || err.message)));
+    }
+    msg = `已更新，以後「${ruleKw}」都歸${patch.category}` + (others.length ? `（本月另 ${others.length} 筆一起改）` : '');
+  }
   closeOverlay('#ov-edit');
-  toast('已更新');
+  toast(msg);
 });
 $('#edit-del').addEventListener('click', async () => {
   if (!editing) return;
@@ -891,6 +1028,27 @@ document.addEventListener('click', (e) => {
   if (closer) closeOverlay(closer.closest('.overlay'));
 });
 $('#ov-edit').addEventListener('click', (e) => { if (e.target === e.currentTarget) closeOverlay('#ov-edit'); });
+
+$('#rule-cat').innerHTML = CATEGORIES.map((c) => `<option value="${esc(c.id)}">${c.emoji} ${esc(c.id)}</option>`).join('');
+$('#rule-form').addEventListener('submit', (e) => {
+  e.preventDefault();
+  const kw = $('#rule-keyword').value.trim();
+  if (!kw) { toast('請輸入店名關鍵字'); return; }
+  if (isMasked(kw)) { toast('關鍵字不能有「＊」（LINE Pay 被遮住的店名都長一樣）'); return; }
+  const result = upsertRule(kw, $('#rule-cat').value);
+  $('#rule-keyword').value = '';
+  toast(result === 'updated' ? `已更新規則：${kw}` : `已新增規則：${kw}`);
+});
+$('#rule-list').addEventListener('click', async (e) => {
+  const id = e.target.closest('[data-del-rule]')?.dataset.delRule;
+  const r = id && state.rules.find((x) => x.id === id);
+  if (!r) return;
+  const ok = await confirmDialog('刪除這條規則？', `${r.keyword} → ${r.category}\n已經記好的交易不會改變。`);
+  if (!ok) return;
+  remove(ref(db, `users/${state.user.uid}/rules/${id}`)).catch((err) => toast('刪除失敗：' + (err.code || err.message)));
+  toast('已刪除規則');
+});
+$('#export-csv').addEventListener('click', exportCsv);
 $('#ov-confirm').addEventListener('click', (e) => { if (e.target === e.currentTarget) $('#dlg-cancel').click(); });
 
 // ===== 離線快取（只在 https 啟用，本機開發不快取）=====

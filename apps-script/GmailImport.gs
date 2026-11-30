@@ -1,0 +1,176 @@
+/**
+ * Gmail 匯入（SPEC 第 4 節）。每小時由觸發器執行 importFromGmail()。
+ * 讀信用 Gmail 進階服務（Gmail API），只需要 gmail.modify 權限（讀信＋貼標籤），不能刪信、寄信。
+ */
+function importFromGmail() {
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(10 * 1000)) {
+    console.warn('上一輪還在執行，這輪跳過');
+    return null;
+  }
+  try {
+    return runImport_({ dryRun: false });
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/**
+ * @param {{dryRun: boolean}} opts  dryRun = 只讀信、解析、分類、統計；不寫 Firebase、不貼標籤
+ */
+function runImport_(opts) {
+  const dryRun = !!(opts && opts.dryRun);
+  const started = Date.now();
+  const uid = dryRun ? '' : getSettings_().uid;
+  const labelIds = dryRun ? {} : ensureLabels_();
+  const userRules = dryRun ? [] : loadUserRules_(uid);
+  const query = buildGmailQuery_();
+
+  // 先把符合條件的信全部列出來再處理（邊處理邊貼標籤會讓分頁結果跑掉）
+  const ids = [];
+  let pageToken;
+  do {
+    const res = Gmail.Users.Messages.list('me', { q: query, maxResults: 100, pageToken });
+    (res.messages || []).forEach((m) => ids.push(m.id));
+    pageToken = res.nextPageToken;
+  } while (pageToken);
+
+  const stats = { dryRun, query, messages: ids.length, processed: 0, rows: 0, imported: 0, existed: 0, skippedSender: 0, failed: 0, byCategory: {}, classifiedBy: {}, unknownStoreTypes: [], timedOut: false };
+  const unknownTypes = {};
+
+  for (const id of ids) {
+    if (Date.now() - started > CONFIG.MAX_RUN_MS) {
+      stats.timedOut = true;
+      console.warn('執行時間快到上限，剩下的信下一輪再處理');
+      break;
+    }
+    stats.processed++;
+    try {
+      processMessage_(id, { uid, labelIds, userRules, stats, unknownTypes, dryRun });
+    } catch (e) {
+      stats.failed++;
+      console.error(JSON.stringify({ event: 'parse_failed', msgId: id, reason: String((e && e.message) || e) }));
+      if (!dryRun) {
+        try { addLabel_(id, labelIds.failed); } catch (e2) { console.error('貼「記帳失敗」標籤也失敗：' + e2.message); }
+      }
+    }
+  }
+
+  stats.unknownStoreTypes = Object.keys(unknownTypes);
+  if (!dryRun && stats.unknownStoreTypes.length) fbPatch_(`users/${uid}/meta/unknownStoreTypes`, unknownTypes);
+  stats.seconds = Math.round((Date.now() - started) / 1000);
+  console.log(JSON.stringify(Object.assign({ event: dryRun ? 'dry_run_done' : 'import_done' }, stats)));
+  return stats;
+}
+
+function processMessage_(id, ctx) {
+  const msg = Gmail.Users.Messages.get('me', id, { format: 'full' });
+  const headers = (msg.payload && msg.payload.headers) || [];
+
+  // SPEC 4.1：寄件者驗證沒過 → 不寫入、記 log（不含內文金額）、貼「記帳略過」
+  const check = verifyCtbcSender(headers, CONFIG.TRUSTED_DOMAIN);
+  if (!check.ok) {
+    ctx.stats.skippedSender++;
+    console.warn(JSON.stringify({ event: 'skip_untrusted_sender', msgId: id, from: headerValue_(headers, 'From'), date: headerValue_(headers, 'Date'), reason: check.reason }));
+    if (!ctx.dryRun) addLabel_(id, ctx.labelIds.skipped);
+    return;
+  }
+
+  const html = extractHtml_(id, msg.payload);
+  if (!html) throw new Error('找不到 HTML 內容');
+  const parsed = parseCtbcHtml(html);
+  if (parsed.errors.length) throw new Error(parsed.errors.join('；'));
+  if (!parsed.rows.length) throw new Error('信裡找不到交易表格');
+
+  const updates = {};
+  parsed.rows.forEach((row, i) => {
+    ctx.stats.rows++;
+    const txnId = `e_${id}_${i + 1}`;
+    // 已經存在就跳過：重跑不重複，也不會蓋掉在 App 裡改過的店名／分類
+    if (!ctx.dryRun && fbExists_(`users/${ctx.uid}/txns/${txnId}`)) {
+      ctx.stats.existed++;
+      return;
+    }
+    const c = classifyTxn(row.merchant, row.storeType, ctx.userRules);
+    ctx.stats.byCategory[c.category] = (ctx.stats.byCategory[c.category] || 0) + 1;
+    ctx.stats.classifiedBy[c.by] = (ctx.stats.classifiedBy[c.by] || 0) + 1;
+    if (c.unknownStoreType) ctx.unknownTypes[toFirebaseKey(row.storeType)] = true;
+    updates[txnId] = {
+      date: row.date,
+      amount: row.amount,
+      merchant: row.merchant,
+      merchantRaw: row.merchant,
+      category: c.category,
+      card: row.last4,
+      source: 'email',
+      storeType: row.storeType,
+      txnType: row.txnType,
+      note: '',
+      emailMsgId: id,
+      merged: false,
+      createdAt: { '.sv': 'timestamp' },
+    };
+  });
+
+  const n = Object.keys(updates).length;
+  if (!ctx.dryRun) {
+    if (n) fbPatch_(`users/${ctx.uid}/txns`, updates); // 同一封信的所有列一次寫入
+    addLabel_(id, ctx.labelIds.done);
+  }
+  ctx.stats.imported += n;
+}
+
+/** 找出 text/html 部分並依 charset 解碼（中信的信是 Big5） */
+function extractHtml_(msgId, payload) {
+  const part = findPart_(payload, 'text/html');
+  if (!part) return '';
+  let data = part.body && part.body.data;
+  if (!data && part.body && part.body.attachmentId) {
+    data = Gmail.Users.Messages.Attachments.get('me', msgId, part.body.attachmentId).data;
+  }
+  if (!data) return '';
+  // 進階服務有時給 base64url 字串、有時直接給位元組陣列，兩種都處理
+  const bytes = typeof data === 'string' ? Utilities.base64DecodeWebSafe(padBase64_(data)) : data;
+  const contentType = headerValue_(part.headers || [], 'Content-Type');
+  const charset = (contentType.match(/charset="?([\w.:-]+)"?/i) || [])[1] || 'UTF-8';
+  return Utilities.newBlob(bytes).getDataAsString(charset);
+}
+
+function findPart_(part, mimeType) {
+  if (!part) return null;
+  if (String(part.mimeType).toLowerCase() === mimeType && part.body && (part.body.data || part.body.attachmentId)) return part;
+  for (const child of part.parts || []) {
+    const found = findPart_(child, mimeType);
+    if (found) return found;
+  }
+  return null;
+}
+
+function padBase64_(s) {
+  const t = String(s).replace(/\s+/g, '');
+  return t + '='.repeat((4 - (t.length % 4)) % 4);
+}
+
+function headerValue_(headers, name) {
+  const h = headers.find((x) => String(x.name).toLowerCase() === name.toLowerCase());
+  return h ? String(h.value) : '';
+}
+
+function ensureLabels_() {
+  const existing = Gmail.Users.Labels.list('me').labels || [];
+  const idOf = (name) => {
+    const found = existing.find((l) => l.name === name);
+    if (found) return found.id;
+    return Gmail.Users.Labels.create({ name, labelListVisibility: 'labelShow', messageListVisibility: 'show' }, 'me').id;
+  };
+  return { done: idOf(CONFIG.LABEL_DONE), failed: idOf(CONFIG.LABEL_FAILED), skipped: idOf(CONFIG.LABEL_SKIPPED) };
+}
+
+function addLabel_(msgId, labelId) {
+  Gmail.Users.Messages.modify({ addLabelIds: [labelId] }, 'me', msgId);
+}
+
+function loadUserRules_(uid) {
+  const data = fbGet_(`users/${uid}/rules`) || {};
+  return Object.keys(data).map((k) => data[k]).filter((r) => r && r.keyword && r.category);
+}
