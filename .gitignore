@@ -1,0 +1,17 @@
+# 含個資（信箱、卡號末四碼、消費習慣），不進公開 repo
+SPEC.md
+database.rules.json
+
+# 密鑰、憑證
+.env
+.env.*
+*.pem
+*.p12
+*service-account*.json
+*firebase-adminsdk*.json
+.clasprc.json
+
+# 工具與系統檔
+.claude/
+node_modules/
+.DS_Store
