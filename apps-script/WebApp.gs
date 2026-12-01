@@ -1,8 +1,10 @@
 /**
  * Apple Pay 捷徑的接收端（SPEC 第 5 節）。部署成網頁應用程式：以 Charlie 身分執行、存取權「所有人」。
  * - 擋人靠 SHORTCUT_SECRET（指令碼屬性）；這支程式不碰 Gmail，只寫 Firebase。
- * - Apps Script 網頁應用程式無法設定 HTTP 狀態碼：成功失敗都回 200，用 {ok, message} 區分。
- *   成功的 message 以「已記帳」開頭，捷徑用「不包含『已記帳』」判斷失敗並跳通知。
+ * - 回覆是一句純文字（例如「已記帳」「記帳失敗：沒有店名」），捷徑直接把它放進通知。
+ *   iOS 27 的捷徑讀不出 JSON 裡的欄位，所以不回 JSON（2026/12/01 實測）。
+ * - Apps Script 網頁應用程式無法設定 HTTP 狀態碼：成功失敗都回 200。
+ *   成功的句子以「已記帳」開頭，失敗的以「記帳失敗：」開頭。
  * - log 只記事件和原因，不記 token、店名、金額。
  */
 function doPost(e) {
@@ -11,37 +13,37 @@ function doPost(e) {
     body = JSON.parse((e && e.postData && e.postData.contents) || '');
   } catch (err) {
     console.warn(JSON.stringify({ event: 'applepay_bad_json' }));
-    return jsonReply_({ ok: false, message: '記帳失敗：資料格式不對' });
+    return textReply_('記帳失敗：資料格式不對');
   }
 
   const secret = PropertiesService.getScriptProperties().getProperty('SHORTCUT_SECRET') || '';
   if (secret.length < 24 || !safeEqual(body && body.token, secret)) {
     console.warn(JSON.stringify({ event: 'applepay_forbidden' }));
-    return jsonReply_({ ok: false, message: '記帳失敗：驗證失敗' });
+    return textReply_('記帳失敗：驗證失敗');
   }
 
   const parsed = parseApplePayPayload(body, taipeiNow_());
   if (!parsed.ok) {
     console.warn(JSON.stringify({ event: 'applepay_invalid', reason: parsed.reason, shape: parsed.shape }));
-    return jsonReply_({ ok: false, message: '記帳失敗：' + parsed.reason });
+    return textReply_('記帳失敗：' + parsed.reason);
   }
   if (body.dryRun === true) {
-    return jsonReply_({ ok: true, dryRun: true, message: '試跑成功（沒有寫入）', card: parsed.txn.card });
+    return textReply_('試跑成功（沒有寫入）：卡別 ' + parsed.txn.card);
   }
 
   const lock = LockService.getScriptLock();
   if (!lock.tryLock(25 * 1000)) {
     console.warn(JSON.stringify({ event: 'applepay_busy' }));
-    return jsonReply_({ ok: false, message: '記帳失敗：系統忙碌，這筆會等銀行通知信入帳' });
+    return textReply_('記帳失敗：系統忙碌，這筆會等銀行通知信入帳');
   }
   try {
     const r = saveApplePayTxn_(parsed);
     console.log(JSON.stringify({ event: 'applepay_saved', result: r.result, card: parsed.txn.card }));
     const message = r.result === 'merged' ? '已記帳（已和銀行通知合併）' : r.result === 'duplicate' ? '已記帳（之前已收到）' : '已記帳';
-    return jsonReply_({ ok: true, message });
+    return textReply_(message);
   } catch (err) {
     console.error(JSON.stringify({ event: 'applepay_error', reason: String((err && err.message) || err).slice(0, 300) }));
-    return jsonReply_({ ok: false, message: '記帳失敗：寫入錯誤' });
+    return textReply_('記帳失敗：寫入錯誤');
   } finally {
     lock.releaseLock();
   }
@@ -78,8 +80,9 @@ function saveApplePayTxn_(parsed) {
   return { result: 'created' };
 }
 
-function jsonReply_(obj) {
-  return ContentService.createTextOutput(JSON.stringify(obj)).setMimeType(ContentService.MimeType.JSON);
+/** 回一句純文字給捷徑（捷徑直接把它顯示成通知） */
+function textReply_(message) {
+  return ContentService.createTextOutput(message).setMimeType(ContentService.MimeType.TEXT);
 }
 
 /** 現在的台灣時間 'YYYY-MM-DDTHH:mm' */
