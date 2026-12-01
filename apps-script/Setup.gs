@@ -36,6 +36,31 @@ function step4_installHourlyTrigger() {
   console.log('✅ 已建立每小時自動匯入');
 }
 
+/**
+ * 第 5 步（第 3 階段）：模擬捷徑送來一筆 Apple Pay 交易，確認會寫入、重送不重複，最後刪掉測試資料。
+ * 用「卡別不明」的測試卡，不會跟任何真實交易合併。
+ */
+function step5_testApplePayFlow() {
+  const { uid } = getSettings_();
+  const parsed = parseApplePayPayload({ merchant: '【測試】Apple Pay 連線測試', amount: 'NT$1', card: '測試卡' }, taipeiNow_());
+  if (!parsed.ok) throw new Error('解析失敗：' + parsed.reason);
+  const path = `users/${uid}/txns/${parsed.txnId}`;
+  const first = saveApplePayTxn_(parsed);
+  const saved = fbGet_(path);
+  const second = saveApplePayTxn_(parsed);
+  // 合併要用的「依時間範圍查交易」也要能用（每小時的 Gmail 匯入會用到）
+  const around = fbTxnsBetween_(uid, shiftMinutes(parsed.txn.date, -10), shiftMinutes(parsed.txn.date, 10));
+  const found = around.some((t) => t.id === parsed.txnId);
+  fbDelete_(path);
+  const gone = fbGet_(path) === null;
+  const ok = first.result === 'created' && !!saved && saved.source === 'applepay' && saved.card === 'unknown'
+    && saved.cardName === '測試卡' && saved.amount === 1 && second.result === 'duplicate' && found && gone;
+  console.log(ok
+    ? '✅ 成功：Apple Pay 交易可以寫入、重送不會重複、依時間查得到，測試資料已刪除'
+    : '❌ 結果不如預期：' + JSON.stringify({ first: first.result, second: second.result, saved: !!saved, foundByTime: found, deleted: gone }));
+  return ok;
+}
+
 /** 停用自動匯入 */
 function stopHourlyTrigger() {
   const n = removeImportTriggers_();

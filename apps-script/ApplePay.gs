@@ -1,0 +1,97 @@
+/**
+ * Apple Pay 捷徑送來的資料（SPEC 第 5 節）。純函式，不呼叫任何 Apps Script 服務（可在電腦上用 node 測試）。
+ */
+
+/**
+ * @param {Object} body  捷徑 POST 的 JSON（已解析）：{ token, merchant, amount, card }
+ * @param {string} now   Apps Script 收到資料的時間 'YYYY-MM-DDTHH:mm'（台灣時間）；捷徑傳的時間一律不用
+ * @return {{ok: true, txnId: string, txn: Object} | {ok: false, reason: string, shape: Object}}
+ *   shape 只描述欄位「長相」（型別、數字換成 9），寫 log 用，不含店名與金額
+ */
+function parseApplePayPayload(body, now) {
+  const b = body && typeof body === 'object' ? body : {};
+  const shape = { merchant: typeof b.merchant, amount: shapeOf_(b.amount), card: typeof b.card };
+  const fail = (reason) => ({ ok: false, reason, shape });
+
+  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(String(now))) return fail('時間格式不對');
+  const merchant = cleanText_(b.merchant, 100);
+  if (!merchant) return fail('沒有店名');
+  const amt = parseTwdAmount_(b.amount);
+  if (amt.foreign) return fail('外幣消費，等銀行通知信入帳');
+  if (!Number.isFinite(amt.value) || amt.value === 0) return fail('金額無法辨識');
+  if (Math.abs(amt.value) > 1000000) return fail('金額超出範圍');
+
+  const cardName = cleanText_(b.card, 60);
+  const card = cardFromName(cardName);
+  return {
+    ok: true,
+    txnId: `a_${now.replace(/[-T:]/g, '')}_${amt.value}_${card}`,
+    txn: {
+      date: now,
+      amount: amt.value,
+      merchant,
+      merchantRaw: merchant,
+      category: '其他',
+      card,
+      cardName: card === 'unknown' ? cardName : '',
+      source: 'applepay',
+      storeType: '',
+      txnType: '',
+      note: '',
+      merged: false,
+    },
+  };
+}
+
+/** Wallet 卡片名稱 → 末四碼。【待確認】實際卡名，第一次嗶卡後定稿 */
+function cardFromName(name) {
+  const n = String(name || '').toUpperCase();
+  if (/0564/.test(n) || /LINE\s*PAY/.test(n)) return '0564';
+  if (/3638/.test(n) || /中油/.test(n)) return '3638';
+  return 'unknown';
+}
+
+/**
+ * 台幣金額清洗：「NT$1,234.00」「$95」「95 元」→ 整數；外幣（US$、¥、JPY…）回 foreign。
+ * @return {{value: number, foreign: boolean}}
+ */
+function parseTwdAmount_(v) {
+  if (typeof v === 'number') return { value: Number.isFinite(v) ? Math.round(v) : NaN, foreign: false };
+  const s = String(v === null || v === undefined ? '' : v).trim();
+  const rest = s.replace(/[\d.,\s]/g, '').replace(/[-−－]/g, '').toUpperCase();
+  const TWD = ['', '$', 'NT$', 'NT', 'NTD', 'TWD', '元', 'NT$元', '$元', 'NTD$', 'TWD$'];
+  if (TWD.indexOf(rest) < 0) {
+    const foreign = /[¥€£₩฿₫₹]/.test(rest) || /^[A-Z]{1,3}\$$/.test(rest) || /^[A-Z]{3}$/.test(rest);
+    return { value: NaN, foreign };
+  }
+  const digits = s.replace(/[^\d.]/g, '');
+  if (!/\d/.test(digits)) return { value: NaN, foreign: false };
+  const n = Math.round(Number(digits));
+  if (!Number.isFinite(n)) return { value: NaN, foreign: false };
+  return { value: /[-−－]/.test(s) ? -n : n, foreign: false };
+}
+
+/** 去掉控制字元、零寬字元、雙向文字控制字元（避免顯示被偽造），收斂空白，限制長度 */
+function cleanText_(v, max) {
+  if (v === null || v === undefined || typeof v === 'object') return '';
+  return String(v)
+    .replace(/[\u0000-\u001F\u007F-\u009F\u200B-\u200F\u2028-\u202E\u2060-\u2069\uFEFF]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, max);
+}
+
+/** 只描述長相：型別；字串的話數字換成 9（最多 24 字） */
+function shapeOf_(v) {
+  if (typeof v !== 'string') return typeof v;
+  return v.replace(/\d/g, '9').slice(0, 24);
+}
+
+/** 比對 token，花的時間不隨「前面幾個字對了」而改變（不洩漏時間差）。secret 空的一律不通過 */
+function safeEqual(input, secret) {
+  const x = String(input === null || input === undefined ? '' : input);
+  const y = String(secret || '');
+  let diff = x.length ^ y.length;
+  for (let i = 0; i < y.length; i++) diff |= (x.charCodeAt(i) | 0) ^ y.charCodeAt(i);
+  return y.length > 0 && diff === 0;
+}

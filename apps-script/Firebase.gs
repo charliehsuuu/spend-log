@@ -29,6 +29,25 @@ const fbPut_ = (path, data) => fbRequest_('put', path, data);
 const fbPatch_ = (path, data) => fbRequest_('patch', path, data);
 const fbDelete_ = (path) => fbRequest_('delete', path);
 
+/** 取出 date 介於 start～end（含）的交易，每筆附上 id（規則裡有 txns 的 .indexOn date） */
+function fbTxnsBetween_(uid, start, end) {
+  const { db } = getSettings_();
+  const qs = [
+    'orderBy=' + encodeURIComponent('"date"'),
+    'startAt=' + encodeURIComponent(JSON.stringify(start)),
+    'endAt=' + encodeURIComponent(JSON.stringify(end)),
+  ].join('&');
+  const res = UrlFetchApp.fetch(`${db}/users/${uid}/txns.json?${qs}`, {
+    headers: { Authorization: 'Bearer ' + ScriptApp.getOAuthToken() },
+    muteHttpExceptions: true,
+  });
+  if (res.getResponseCode() !== 200) {
+    throw new Error(`Firebase 查詢交易失敗：HTTP ${res.getResponseCode()} ${res.getContentText().slice(0, 200)}`);
+  }
+  const data = JSON.parse(res.getContentText() || 'null') || {};
+  return Object.keys(data).map((id) => Object.assign({ id }, data[id]));
+}
+
 /** 只問「存不存在」，不下載內容 */
 function fbExists_(path) {
   const { db } = getSettings_();

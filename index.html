@@ -82,6 +82,8 @@ input { font: inherit; color: inherit; font-size: 16px; }
 .cat-amt { text-align: right; font-weight: 700; }
 .cat-amt small { display: block; font-weight: 400; color: var(--muted); font-size: 12px; }
 .refund { color: var(--refund); }
+.tag { display: inline-block; font-size: 11px; line-height: 1.6; padding: 0 6px; margin-right: 4px; border-radius: 999px; background: #f6e3b8; color: #7a5200; font-weight: 600; vertical-align: 1px; }
+.hint { background: #fbf0d6; color: #6b4a00; border-radius: 12px; padding: 8px 12px; font-size: 14px; margin-top: 8px; }
 
 /* 明細 */
 .filter-bar { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; }
@@ -282,6 +284,7 @@ input { font: inherit; color: inherit; font-size: 16px; }
       <button class="icon-btn" data-close aria-label="關閉">✕</button>
     </div>
     <p id="edit-src" class="note"></p>
+    <p id="edit-reconcile" class="hint" hidden>⚠️ 待對帳：超過 2 天還沒收到銀行通知信。可能是刷卡被拒或取消、金額跟銀行不同（例如加油、外幣），或用了其他卡。如果確定是重複的，可以刪除這筆。</p>
     <div id="edit-fixed" class="card note mt"></div>
     <div id="edit-manual">
       <label class="field"><span>金額</span><input id="edit-amount" class="input num" type="number" inputmode="numeric" step="1"></label>
@@ -332,7 +335,7 @@ const firebaseConfig = {
   appId: '1:833479142427:web:1d2bb46bbb4e5093065cbe',
 };
 
-const APP_VERSION = '1.1.0';
+const APP_VERSION = '1.2.0';
 const TZ = 'Asia/Taipei';
 
 const CATEGORIES = [
@@ -356,6 +359,22 @@ const CARDS = [
   { id: '3638', label: '中油 3638' },
 ];
 const cardLabel = (id) => (CARDS.find((c) => c.id === id) || { label: id || '【待補】' }).label;
+/** 交易的付款方式文字：Apple Pay 卡別不明時顯示「【待補】原始卡名」 */
+const cardText = (t) => (t.card === 'unknown' ? `【待補】${t.cardName || '卡別不明'}` : cardLabel(t.card));
+
+/** 'YYYY-MM-DDTHH:mm' 加減分鐘 */
+function shiftLocal(s, deltaMin) {
+  const m = String(s).match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})/);
+  if (!m) return String(s);
+  const d = new Date(Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5]) + deltaMin * 60000);
+  const p = (x) => String(x).padStart(2, '0');
+  return `${d.getUTCFullYear()}-${p(d.getUTCMonth() + 1)}-${p(d.getUTCDate())}T${p(d.getUTCHours())}:${p(d.getUTCMinutes())}`;
+}
+
+/** SPEC 第 6 節「待對帳」：Apple Pay 交易超過 2 天還沒跟銀行通知合併（只提示，不自動刪） */
+function needsReconcile(t) {
+  return t.source === 'applepay' && !t.merged && t.date < shiftLocal(taipeiNow(), -2 * 24 * 60);
+}
 
 const SOURCES = {
   email: { icon: '✉️', label: 'Email 匯入' },
@@ -583,6 +602,8 @@ function normalize(id, t) {
     note: String(t.note || ''),
     merged: !!t.merged,
     createdAt: Number(t.createdAt) || 0,
+    cardName: String(t.cardName || ''),
+    emailMerchant: String(t.emailMerchant || ''),
   };
 }
 
@@ -650,8 +671,8 @@ async function exportCsv() {
   const items = [...state.txns].sort((a, b) => a.date.localeCompare(b.date));
   if (!items.length) { toast('這個月沒有交易可以匯出'); return; }
   const header = ['日期', '時間', '店名', '原始店名', '分類', '金額', '付款方式', '來源', '商店類型', '交易類型', '備註'];
-  const rows = items.map((t) => [t.date.slice(0, 10), t.date.slice(11, 16), t.merchant, t.merchantRaw, t.category, t.amount, cardLabel(t.card), srcOf(t.source).label, t.storeType, t.txnType, t.note]);
-  const csv = '﻿' + [header, ...rows].map((r) => r.map(csvCell).join(',')).join('\r\n') + '\r\n';
+  const rows = items.map((t) => [t.date.slice(0, 10), t.date.slice(11, 16), t.merchant, t.merchantRaw, t.category, t.amount, cardText(t), srcOf(t.source).label, t.storeType, t.txnType, t.note]);
+  const csv = '\uFEFF' + [header, ...rows].map((r) => r.map(csvCell).join(',')).join('\r\n') + '\r\n';
   const name = `spend-log-${state.ym}.csv`;
   const file = new File([csv], name, { type: 'text/csv' });
   const touch = matchMedia('(pointer: coarse)').matches;
@@ -811,7 +832,7 @@ function txnRow(t) {
   const s = srcOf(t.source);
   return `<button class="txn" data-id="${esc(t.id)}">
     <span class="cat-ico" style="background:${c.color}26">${c.emoji}</span>
-    <div><div class="title">${esc(displayName(t))}</div><div class="sub">${esc(t.category)}・${esc(cardLabel(t.card))}・${esc(t.date.slice(11, 16))}</div></div>
+    <div><div class="title">${esc(displayName(t))}</div><div class="sub">${needsReconcile(t) ? '<span class="tag">待對帳</span>' : ''}${esc(t.category)}・${esc(cardText(t))}・${esc(t.date.slice(11, 16))}</div></div>
     <div class="amt num${t.amount < 0 ? ' refund' : ''}">${money(t.amount)}<small role="img" aria-label="${esc(s.label)}" title="${esc(s.label)}">${s.icon}</small></div>
   </button>`;
 }
@@ -920,14 +941,16 @@ function openEdit(id) {
     $('#edit-date').value = t.date;
     $('#edit-cards').innerHTML = cardSegHTML(editing.newCard);
   } else {
-    $('#edit-fixed').textContent = `${money(t.amount)}・${t.date.replace('T', ' ')}・${cardLabel(t.card)}`;
+    $('#edit-fixed').textContent = `${money(t.amount)}・${t.date.replace('T', ' ')}・${cardText(t)}`;
   }
   $('#edit-merchant').value = t.merchant;
   const raw = [];
   if (t.merchantRaw && t.merchantRaw !== t.merchant) raw.push(`原始店名：${t.merchantRaw}`);
+  if (t.emailMerchant && t.emailMerchant !== t.merchant) raw.push(`銀行通知的店名：${t.emailMerchant}`);
   if (t.storeType || t.txnType) raw.push(`商店類型：${[t.storeType, t.txnType].filter(Boolean).join('／')}`);
   $('#edit-raw').textContent = raw.join('\n');
   $('#edit-raw').hidden = !raw.length;
+  $('#edit-reconcile').hidden = !needsReconcile(t);
   $('#edit-cats').innerHTML = catGridHTML(editing.newCat);
   $('#edit-note').value = t.note;
   const ruleKw = ruleKeywordFor(t);

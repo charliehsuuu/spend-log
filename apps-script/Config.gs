@@ -2,6 +2,7 @@
  * 設定。uid、資料庫網址放在「指令碼屬性」（Script Properties），不寫在程式裡、不進 GitHub：
  *   OWNER_UID        Firebase Authentication 裡 Charlie 的使用者 UID
  *   FIREBASE_DB_URL  https://spend-log-f511e-default-rtdb.asia-southeast1.firebasedatabase.app
+ *   SHORTCUT_SECRET  Apple Pay 捷徑的 token（32 字元亂碼；換 token 時改這裡和捷徑）
  */
 const CONFIG = {
   SENDER: 'bank.csc@inib.ctbcbank.com',
@@ -11,6 +12,7 @@ const CONFIG = {
   LABEL_FAILED: '記帳失敗',
   LABEL_SKIPPED: '記帳略過',
   LOOKBACK_DAYS: 60,
+  MERGE_WINDOW_MIN: 10, // SPEC 第 6 節：Apple Pay 與 Email 時間差 10 分鐘內才合併
   MAX_RUN_MS: 5 * 60 * 1000, // Apps Script 單次上限 6 分鐘，留 1 分鐘緩衝
 };
 

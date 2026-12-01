@@ -7,10 +7,11 @@ const vm = require('vm');
 const assert = require('assert');
 
 const ctx = vm.createContext({ console });
-for (const f of ['Parser.gs', 'SenderCheck.gs', 'Classify.gs']) {
+for (const f of ['Parser.gs', 'SenderCheck.gs', 'Classify.gs', 'ApplePay.gs', 'Merge.gs']) {
   vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'apps-script', f), 'utf8'), ctx, { filename: f });
 }
 const { parseCtbcHtml, verifyCtbcSender, classifyTxn, toFirebaseKey } = ctx;
+const { parseApplePayPayload, cardFromName, safeEqual, findMergeCandidate, shiftMinutes, mergePatchForApplePay, mergePatchForEmail } = ctx;
 const plain = (x) => JSON.parse(JSON.stringify(x)); // 跨 vm 的物件轉成一般物件再比較
 
 let passed = 0;
@@ -168,6 +169,123 @@ test('使用者規則的分類不在清單裡 → 忽略', () => {
 test('Firebase key 轉換：/ . # $ [ ] 換成全形', () => {
   assert.strictEqual(toFirebaseKey('交通汽修/停車'), '交通汽修／停車');
   assert.strictEqual(toFirebaseKey('a.b#c$d[e]'), 'a．b＃c＄d［e］');
+});
+
+// ---------- Apple Pay 捷徑資料 ----------
+const NOW = '2026-12-01T12:30';
+const AP = (body) => plain(parseApplePayPayload(body, NOW));
+
+console.log('ApplePay');
+test('一般資料：金額清洗、卡別、txnId、時間用收到的時間', () => {
+  const r = AP({ token: 'x', merchant: '7-ELEVEN 測試門市', amount: 'NT$1,234.00', card: 'LINE Pay 信用卡', time: '2020-01-01 00:00' });
+  assert.strictEqual(r.ok, true, r.reason);
+  assert.strictEqual(r.txnId, 'a_202612011230_1234_0564');
+  assert.deepStrictEqual(r.txn, { date: NOW, amount: 1234, merchant: '7-ELEVEN 測試門市', merchantRaw: '7-ELEVEN 測試門市', category: '其他', card: '0564', cardName: '', source: 'applepay', storeType: '', txnType: '', note: '', merged: false });
+});
+test('各種台幣寫法都認得', () => {
+  for (const [v, n] of [['$95', 95], ['NT$ 95', 95], ['95 元', 95], ['95.4', 95], ['95.5', 96], [95, 95], ['TWD 1,000', 1000], ['NT$\u00A095', 95]]) {
+    const r = AP({ merchant: 'A', amount: v, card: '中油聯名卡' });
+    assert.strictEqual(r.ok, true, `${v}: ${r.reason}`);
+    assert.strictEqual(r.txn.amount, n, String(v));
+  }
+});
+test('外幣不收（等銀行通知信用台幣入帳）', () => {
+  for (const v of ['US$12.50', '¥1,200', 'JPY 1200', 'HK$30', '€9.99', '£5']) {
+    const r = AP({ merchant: 'A', amount: v, card: 'LINE Pay' });
+    assert.strictEqual(r.ok, false, v);
+    assert.match(r.reason, /外幣/, v);
+  }
+});
+test('金額有問題 → 不收；錯誤 log 只有「形狀」不含金額', () => {
+  const bad = AP({ merchant: 'A', amount: '金額待確認', card: 'LINE Pay' });
+  assert.strictEqual(bad.ok, false);
+  assert.match(bad.reason, /金額無法辨識/);
+  assert.strictEqual(AP({ merchant: 'A', amount: '0', card: 'x' }).ok, false);
+  assert.match(AP({ merchant: 'A', amount: '2000000', card: 'x' }).reason, /超出範圍/);
+  const shape = AP({ merchant: '秘密店名', amount: 'NT$999x', card: 'x' }).shape;
+  assert.strictEqual(JSON.stringify(shape).includes('秘密'), false);
+  assert.strictEqual(shape.amount.includes('999'), true); // 數字被換成 9，看不出原本金額
+});
+test('卡別：LINE Pay / 0564 → 0564；中油 / 3638 → 3638；其他 → unknown 並保留卡名', () => {
+  assert.strictEqual(cardFromName('LINE Pay信用卡'), '0564');
+  assert.strictEqual(cardFromName('•••• 0564'), '0564');
+  assert.strictEqual(cardFromName('line pay'), '0564');
+  assert.strictEqual(cardFromName('中國信託中油聯名卡'), '3638');
+  assert.strictEqual(cardFromName('Visa •••• 3638'), '3638');
+  const r = AP({ merchant: 'A', amount: '10', card: '其他銀行 Visa 1111' });
+  assert.strictEqual(r.txn.card, 'unknown');
+  assert.strictEqual(r.txn.cardName, '其他銀行 Visa 1111');
+  assert.strictEqual(r.txnId, 'a_202612011230_10_unknown');
+});
+test('店名：濾掉控制字元、零寬與雙向文字控制字元，限制 100 字；空的或不是字串 → 不收', () => {
+  const r = AP({ merchant: 'A\u0000B\u202Eevil\u200B\nC', amount: '1', card: 'x' });
+  assert.strictEqual(r.txn.merchant, 'A B evil C');
+  assert.strictEqual(AP({ merchant: 'x'.repeat(300), amount: '1', card: 'x' }).txn.merchant.length, 100);
+  assert.strictEqual(AP({ merchant: '   ', amount: '1', card: 'x' }).ok, false);
+  assert.strictEqual(AP({ merchant: { a: 1 }, amount: '1', card: 'x' }).ok, false);
+  assert.strictEqual(plain(parseApplePayPayload(null, NOW)).ok, false);
+});
+test('收到時間格式不對 → 不收', () => {
+  assert.strictEqual(plain(parseApplePayPayload({ merchant: 'A', amount: '1' }, '2026/12/01 12:30')).ok, false);
+});
+test('token 比對', () => {
+  const s = 'Abcdefghijklmnopqrstuvwxyz012345';
+  assert.strictEqual(safeEqual(s, s), true);
+  assert.strictEqual(safeEqual(s.slice(0, -1) + '6', s), false);
+  assert.strictEqual(safeEqual(s + 'x', s), false);
+  assert.strictEqual(safeEqual(s.slice(0, 10), s), false);
+  assert.strictEqual(safeEqual(undefined, s), false);
+  assert.strictEqual(safeEqual('', ''), false);
+  assert.strictEqual(safeEqual('anything', ''), false);
+});
+
+// ---------- 合併 ----------
+const apTxn = (id, date, amount, card, extra) => Object.assign({ id, date, amount, card, source: 'applepay', merged: false, category: '其他', merchant: 'Apple Pay 店名' }, extra || {});
+
+console.log('Merge');
+test('時間加減分鐘：跨日、跨月、跨年', () => {
+  assert.strictEqual(shiftMinutes('2026-12-01T00:05', -10), '2026-11-30T23:55');
+  assert.strictEqual(shiftMinutes('2026-12-31T23:55', 10), '2027-01-01T00:05');
+  assert.strictEqual(shiftMinutes('2026-02-28T23:59', 1), '2026-03-01T00:00');
+});
+test('同卡、同金額、10 分鐘內 → 合併；多筆取時間最近的', () => {
+  const cands = [apTxn('a1', '2026-11-26T08:41', 95, '0564'), apTxn('a2', '2026-11-26T08:48', 95, '0564'), apTxn('a3', '2026-11-26T08:50', 140, '0564')];
+  const r = findMergeCandidate({ date: '2026-11-26T08:50', amount: 95, card: '0564' }, cands, 'applepay', 10);
+  assert.strictEqual(r && r.id, 'a2');
+});
+test('不合併的情況：超過 10 分鐘、不同卡、金額不同、已合併、來源不同、卡別不明', () => {
+  const t = { date: '2026-11-26T08:50', amount: 95, card: '0564' };
+  const none = (c) => assert.strictEqual(findMergeCandidate(t, [c], 'applepay', 10), null, JSON.stringify(c));
+  none(apTxn('x', '2026-11-26T08:39', 95, '0564'));
+  none(apTxn('x', '2026-11-26T08:50', 95, '3638'));
+  none(apTxn('x', '2026-11-26T08:50', 96, '0564'));
+  none(apTxn('x', '2026-11-26T08:50', 95, '0564', { merged: true }));
+  none(apTxn('x', '2026-11-26T08:50', 95, '0564', { source: 'manual' }));
+  none(apTxn('x', '2026-11-26T08:50', 95, 'unknown'));
+  assert.strictEqual(findMergeCandidate({ date: t.date, amount: 95, card: 'unknown' }, [apTxn('x', t.date, 95, 'unknown')], 'applepay', 10), null);
+});
+test('同一封信兩筆一樣的消費 → 各自配到不同的 Apple Pay 交易', () => {
+  const cands = [apTxn('a1', '2026-11-26T12:00', 50, '0564'), apTxn('a2', '2026-11-26T12:01', 50, '0564')];
+  const used = {};
+  const r1 = findMergeCandidate({ date: '2026-11-26T12:00', amount: 50, card: '0564' }, cands, 'applepay', 10, used);
+  used[r1.id] = true;
+  const r2 = findMergeCandidate({ date: '2026-11-26T12:00', amount: 50, card: '0564' }, cands, 'applepay', 10, used);
+  assert.deepStrictEqual([r1.id, r2.id], ['a1', 'a2']);
+  used[r2.id] = true;
+  assert.strictEqual(findMergeCandidate({ date: '2026-11-26T12:00', amount: 50, card: '0564' }, cands, 'applepay', 10, used), null);
+});
+test('信件併進 Apple Pay：店名不動、補銀行資訊；只有「其他」才重新分類', () => {
+  const row = { merchant: '連支＊餐廳', storeType: '餐飲美食', txnType: '行動支付' };
+  const p = plain(mergePatchForApplePay(apTxn('a', 'x', 1, '0564'), row, 'msg1', '餐飲'));
+  assert.deepStrictEqual(p, { storeType: '餐飲美食', txnType: '行動支付', emailMsgId: 'msg1', emailMerchant: '連支＊餐廳', merged: true, category: '餐飲' });
+  const keep = plain(mergePatchForApplePay(apTxn('a', 'x', 1, '0564', { category: '購物' }), row, 'msg1', '餐飲'));
+  assert.strictEqual('category' in keep, false);
+  assert.strictEqual('merchant' in keep, false);
+});
+test('Apple Pay 晚到、併進既有的 Email 交易：店名換成 Apple Pay 的，銀行店名留著', () => {
+  const email = { merchant: '連支＊餐廳', merchantRaw: '連支＊餐廳', category: '其他' };
+  const p = plain(mergePatchForEmail(email, { merchant: '摩斯漢堡 測試店' }, '餐飲'));
+  assert.deepStrictEqual(p, { merchant: '摩斯漢堡 測試店', merchantRaw: '摩斯漢堡 測試店', emailMerchant: '連支＊餐廳', merged: true, category: '餐飲' });
 });
 
 console.log(`\n${passed} 通過，${failed} 失敗`);

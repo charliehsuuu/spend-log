@@ -35,7 +35,7 @@ function runImport_(opts) {
     pageToken = res.nextPageToken;
   } while (pageToken);
 
-  const stats = { dryRun, query, messages: ids.length, processed: 0, rows: 0, imported: 0, existed: 0, skippedSender: 0, failed: 0, byCategory: {}, classifiedBy: {}, unknownStoreTypes: [], timedOut: false };
+  const stats = { dryRun, query, messages: ids.length, processed: 0, rows: 0, imported: 0, merged: 0, existed: 0, skippedSender: 0, failed: 0, byCategory: {}, classifiedBy: {}, unknownStoreTypes: [], timedOut: false };
   const unknownTypes = {};
 
   for (const id of ids) {
@@ -82,20 +82,42 @@ function processMessage_(id, ctx) {
   if (parsed.errors.length) throw new Error(parsed.errors.join('；'));
   if (!parsed.rows.length) throw new Error('信裡找不到交易表格');
 
+  // SPEC 第 6 節：先撈出這封信時間範圍（前後 10 分鐘）內的交易，給合併用
+  const win = CONFIG.MERGE_WINDOW_MIN;
+  const dates = parsed.rows.map((r) => r.date).sort();
+  const candidates = ctx.dryRun ? [] : fbTxnsBetween_(ctx.uid, shiftMinutes(dates[0], -win), shiftMinutes(dates[dates.length - 1], win));
+  const used = {};
+
   const updates = {};
+  let created = 0;
   parsed.rows.forEach((row, i) => {
     ctx.stats.rows++;
     const txnId = `e_${id}_${i + 1}`;
-    // 已經存在就跳過：重跑不重複，也不會蓋掉在 App 裡改過的店名／分類
-    if (!ctx.dryRun && fbExists_(`users/${ctx.uid}/txns/${txnId}`)) {
+    // 已經存在（或已併進 Apple Pay 筆）就跳過：重跑不重複，也不會蓋掉在 App 裡改過的店名／分類
+    if (!ctx.dryRun && (fbExists_(`users/${ctx.uid}/txns/${txnId}`) || fbExists_(`users/${ctx.uid}/meta/mergedEmailRows/${txnId}`))) {
       ctx.stats.existed++;
       return;
     }
+
+    // 找得到同卡、同金額、10 分鐘內、還沒合併的 Apple Pay 交易 → 併進那筆（店名保留 Apple Pay 的）
+    const ap = findMergeCandidate({ date: row.date, amount: row.amount, card: row.last4 }, candidates, 'applepay', win, used);
+    if (ap) {
+      used[ap.id] = true;
+      const c = classifyTxn(ap.merchant, row.storeType, ctx.userRules);
+      if (c.unknownStoreType) ctx.unknownTypes[toFirebaseKey(row.storeType)] = true;
+      const patch = mergePatchForApplePay(ap, row, id, c.category);
+      Object.keys(patch).forEach((k) => { updates[`txns/${ap.id}/${k}`] = patch[k]; });
+      updates[`meta/mergedEmailRows/${txnId}`] = ap.id;
+      ctx.stats.merged++;
+      return;
+    }
+
     const c = classifyTxn(row.merchant, row.storeType, ctx.userRules);
     ctx.stats.byCategory[c.category] = (ctx.stats.byCategory[c.category] || 0) + 1;
     ctx.stats.classifiedBy[c.by] = (ctx.stats.classifiedBy[c.by] || 0) + 1;
     if (c.unknownStoreType) ctx.unknownTypes[toFirebaseKey(row.storeType)] = true;
-    updates[txnId] = {
+    created++;
+    updates[`txns/${txnId}`] = {
       date: row.date,
       amount: row.amount,
       merchant: row.merchant,
@@ -112,12 +134,11 @@ function processMessage_(id, ctx) {
     };
   });
 
-  const n = Object.keys(updates).length;
   if (!ctx.dryRun) {
-    if (n) fbPatch_(`users/${ctx.uid}/txns`, updates); // 同一封信的所有列一次寫入
+    if (Object.keys(updates).length) fbPatch_(`users/${ctx.uid}`, updates); // 同一封信的所有列（含合併）一次寫入
     addLabel_(id, ctx.labelIds.done);
   }
-  ctx.stats.imported += n;
+  ctx.stats.imported += created;
 }
 
 /** 找出 text/html 部分並依 charset 解碼（中信的信是 Big5） */
