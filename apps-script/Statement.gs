@@ -103,11 +103,11 @@ function matchStatementRows(rows, existing) {
 }
 
 /** 帳單的一筆 → 要寫進 Firebase 的交易（createdAt 由呼叫端加） */
-function statementTxn(month, row, category) {
+function statementTxn(month, row, category, displayName) {
   return {
     date: `${row.date}T12:00`,
     amount: row.amount,
-    merchant: row.merchant,
+    merchant: displayName || row.merchant,
     merchantRaw: row.merchant,
     category,
     card: row.card,
@@ -118,4 +118,10 @@ function statementTxn(month, row, category) {
     merged: false,
     statementMonth: month,
   };
+}
+
+/** 帳單店名的顯示名稱（PrivateRules.gs 的 MERCHANT_ALIASES；沒有就用原名） */
+function aliasName(raw) {
+  const map = typeof MERCHANT_ALIASES !== 'undefined' ? MERCHANT_ALIASES : {};
+  return Object.prototype.hasOwnProperty.call(map, raw) ? map[raw] : raw;
 }

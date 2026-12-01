@@ -107,6 +107,29 @@ function step7_backfillRecurring() {
   return list.length;
 }
 
+/**
+ * 第 8 步：已經匯入的帳單交易，套用店名對照（MERCHANT_ALIASES）。
+ * 只改店名還沒被手動改過的；分類是「其他」的順便重新分類。
+ */
+function step8_applyMerchantAliases() {
+  const { uid } = getSettings_();
+  const userRules = loadUserRules_(uid);
+  const list = fbTxnsBetween_(uid, '2026-01-01T00:00', '2027-12-31T23:59');
+  const updates = {};
+  let n = 0;
+  list.forEach((t) => {
+    if (t.source !== 'statement' || t.merchant !== t.merchantRaw) return;
+    const name = aliasName(t.merchantRaw);
+    if (name === t.merchantRaw) return;
+    updates[`txns/${t.id}/merchant`] = name;
+    if (t.category === '其他') updates[`txns/${t.id}/category`] = classifyTxn(name, '', userRules).category;
+    n++;
+  });
+  if (n) fbPatch_(`users/${uid}`, updates);
+  console.log(`已套用店名對照 ${n} 筆`);
+  return n;
+}
+
 /** 停用自動匯入 */
 function stopHourlyTrigger() {
   const n = removeImportTriggers_();

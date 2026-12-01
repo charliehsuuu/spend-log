@@ -108,8 +108,9 @@ function handleStatement_(body) {
       date: row.date,
       amount: row.amount,
       merchant: row.merchant,
+      name: aliasName(row.merchant),
       card: row.card,
-      category: classifyTxn(row.merchant, '', userRules).category,
+      category: classifyTxn(aliasName(row.merchant), '', userRules).category,
       status: done[row.id] ? 'imported' : match ? 'matched' : 'new',
       match,
     }));
@@ -121,7 +122,7 @@ function handleStatement_(body) {
     rows.forEach((r) => {
       if (r.status === 'imported') return;
       if (r.status === 'new') {
-        updates[`txns/${r.id}`] = Object.assign(statementTxn(parsed.month, r, r.category), { createdAt: { '.sv': 'timestamp' } });
+        updates[`txns/${r.id}`] = Object.assign(statementTxn(parsed.month, r, r.category, r.name), { createdAt: { '.sv': 'timestamp' } });
       }
       updates[`meta/statementRows/${r.id}`] = r.match || true;
     });

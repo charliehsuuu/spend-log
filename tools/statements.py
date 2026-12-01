@@ -47,21 +47,23 @@ def pick_year(month, mm, stmt_year, stmt_month):
 
 
 # ---------- 玉山 ----------
-ESUN_ROW = re.compile(r'^(\d{2})/(\d{2}) (\d{2})/(\d{2})(.+)$')
+ESUN_ROW = re.compile(r'^(\d{2})/(\d{2}) ?(\d{2})/(\d{2})(.+)$')  # 舊版帳單兩個日期黏在一起
 ESUN_AMT = re.compile(r'TWD\s*(-?[\d,]+)\s*$')
 
 
 def parse_esun(text):
-    m = re.search(r'這是您\s*(\d{4})年(\d{1,2})月\s*信用卡帳單', text)
+    m = re.search(r'這是您\s*(\d{3,4})年(\d{1,2})月\s*信用卡帳單', text)  # 西元或民國年
     if not m:
         raise SystemExit('找不到玉山帳單月份')
     sy, sm = int(m.group(1)), int(m.group(2))
+    if sy < 1911:
+        sy += 1911
     total = re.search(r'TWD\s+[\d,]+\s+([\d,]+)\s+[\d,]+\s+[\d,]+', text)  # 上期未繳 本期新增 本期應繳 最低應繳
     rows, skipped = [], []
     in_detail = False
     for raw in text.splitlines():
         line = raw.strip()
-        if line.startswith('本期回饋') or line.startswith('本期消費明細'):
+        if line.startswith(('本期回饋', '本期費用', '本期消費明細')):
             in_detail = True
             continue
         if line.startswith('本期合計'):
@@ -130,8 +132,177 @@ def parse_fubon(text):
             'statementTotal': to_int(total.group(4)) if total else None}
 
 
-def parse_ctbc(text):
-    raise SystemExit('中信帳單的格式還沒寫：等第一份解鎖的中信帳單，看過版面再補（SPEC 第 4.2 節【待確認】）。')
+# ---------- 中信（整份是圖片，用 Mac 內建文字辨識）----------
+ROC_DATE = re.compile(r'^(\d{3})/(\d{2})/(\d{2})$')
+NUM = re.compile(r'^[-−]?[\d,]+$')
+
+
+def ocr_obs(path):
+    """跑 tools/ocr_pdf.swift（兩輪），去掉兩輪重複辨識到的同一個字"""
+    r = subprocess.run(['swift', str(ROOT / 'tools' / 'ocr_pdf.swift'), str(path)],
+                       capture_output=True, text=True, timeout=900)
+    if r.returncode != 0:
+        raise SystemExit('文字辨識失敗：' + r.stderr[-300:])
+    out = []
+    for o in (json.loads(x) for x in r.stdout.splitlines() if x.strip()):
+        o['cy'] = o['y'] + o['h'] / 2
+        o['text'] = o['text'].strip()
+        if not o['text']:
+            continue
+        dup = next((q for q in out if q['page'] == o['page'] and abs(q['cy'] - o['cy']) < 0.003
+                    and abs(q['x'] - o['x']) < 0.012), None)
+        if dup:
+            score = lambda s: (2 if ROC_DATE.match(s) or NUM.match(s) else 1, len(s))
+            if score(o['text']) > score(dup['text']):  # 留格式正確、比較完整的那個
+                dup.update(o)
+            continue
+        out.append(o)
+    return out
+
+
+def ocr_lines(path):
+    """給月份判斷用：依高度粗分成一行一行"""
+    obs = ocr_obs(path)
+    lines = []
+    for page in sorted({o['page'] for o in obs}):
+        cur, cur_y = [], None
+        for o in sorted((o for o in obs if o['page'] == page), key=lambda o: o['cy']):
+            if cur and abs(o['cy'] - cur_y) > 0.0045:
+                lines.append(cur)
+                cur = []
+            if not cur:
+                cur_y = o['cy']
+            cur.append(o)
+        if cur:
+            lines.append(cur)
+    return [sorted(l, key=lambda o: o['x']) for l in lines], obs, path
+
+
+def parse_ctbc(lines_and_obs):
+    lines, obs = lines_and_obs[0], lines_and_obs[1]
+    flat = '\n'.join(' | '.join(o['text'] for o in l) for l in lines)
+    m = re.search(r'(\d{3})年(\d{2})月', flat)
+    if not m:
+        raise SystemExit('找不到中信帳單月份')
+    month = f'{int(m.group(1)) + 1911}-{m.group(2)}'
+    # 帳單摘要列：結帳日 上期 本期帳款 (循環利息) 已繳 調整退款 本期應繳
+    summary = None
+    for l in lines:
+        texts = [o['text'] for o in l]
+        if ROC_DATE.match(texts[0]) and len(texts) >= 5 and all(re.match(r'^[+\-−]?[\d,]+$', t) for t in texts[1:]):
+            summary = [to_int(t.replace('+', '').replace('−', '-')) for t in texts[1:]]
+            break
+    # 欄位位置：從表頭找
+    head = {}
+    for o in obs:
+        for key in ('入帳起息日', '消費暨收費摘要表', '台幣金額', '卡號末四碼', '消費地'):
+            if o['text'].startswith(key) and key not in head:
+                head[key] = o['x']
+    if len(head) < 5:
+        raise SystemExit('找不到中信帳單的表頭')
+    cols = {
+        'd2': (head['入帳起息日'] - 0.006, head['消費暨收費摘要表'] - 0.006),
+        'mer': (head['消費暨收費摘要表'] - 0.006, head['台幣金額'] - 0.03),
+        'amt': (head['台幣金額'] - 0.03, head['卡號末四碼'] - 0.006),
+        'card': (head['卡號末四碼'] - 0.006, head['消費地'] - 0.01),
+    }
+    # 每一列以「消費日」定位，四個欄位各自裁下來再辨識一次（ocr_cells.swift）
+    # 「消費日」欄長得像日期的都算一列（有時辨識成 LO/LL/SLL 這種亂碼，日期再逐格重讀）
+    anchors = sorted((o for o in obs if re.fullmatch(r'\S{2,3}/\S{2}/\S{2,3}', o['text'])
+                      and o['x'] < cols['d2'][0] and o['x'] > cols['d2'][0] - 0.12),
+                     key=lambda o: (o['page'], o['cy']))
+    reqs = []
+    # 金額欄有底紋，單一裁法常讀不到：用 5 種裁法各讀一次，取多數一致的數字
+    # (左右加寬, 右邊加寬, 上下半高, 語言, 上下位移, 黑白門檻)；黑白版去掉底紋，最準
+    amt_variants = [(0, 0, 0.0043, 'en', 0, 110), (0, 0, 0.0043, '', 0, 110), (0, 0, 0.0050, 'en', 0, 140),
+                    (-0.015, 0.003, 0.0045, 'en', 0, 90), (-0.015, 0.003, 0.0045, '', 0, 140),
+                    (0, 0, 0.0043, 'en', 0, None), (-0.03, 0.003, 0.006, '', 0, None)]
+    for i, an in enumerate(anchors):
+        for k, (x0, x1) in cols.items():
+            if k == 'amt':
+                for v, (dx0, dx1, dy, lang, sh, thr) in enumerate(amt_variants):
+                    q = {'id': f'{i}:amt{v}', 'page': an['page'], 'x0': x0 + dx0, 'x1': x1 + dx1,
+                         'y0': an['cy'] + sh - dy, 'y1': an['cy'] + sh + dy, 'lang': lang}
+                    if thr:
+                        q['bin'] = thr
+                    reqs.append(q)
+                continue
+            reqs.append({'id': f'{i}:{k}', 'page': an['page'], 'x0': x0, 'x1': x1,
+                         'y0': an['cy'] - 0.0043, 'y1': an['cy'] + 0.0043})
+        reqs.append({'id': f'{i}:d1', 'page': an['page'], 'x0': an['x'] - 0.006, 'x1': cols['d2'][0],
+                     'y0': an['cy'] - 0.0043, 'y1': an['cy'] + 0.0043, 'lang': 'en', 'bin': 110})
+    # 整條金額欄（轉黑白），每段高 0.10、重疊 0.02，辨識後按高度對回每一列（這個最準，算 3 票）
+    for page in sorted({a['page'] for a in anchors}):
+        ys = [a['cy'] for a in anchors if a['page'] == page]
+        y, top = min(ys) - 0.01, max(ys) + 0.01
+        n = 0
+        while y < top:
+            reqs.append({'id': f'col:{page}:{n}', 'page': page, 'x0': cols['amt'][0], 'x1': cols['amt'][1],
+                         'y0': y, 'y1': min(top, y + 0.10), 'lang': 'en', 'bin': 110, 'detail': True})
+            y += 0.08
+            n += 1
+    r = subprocess.run(['swift', str(ROOT / 'tools' / 'ocr_cells.swift'), str(lines_and_obs[2])],
+                       input='\n'.join(json.dumps(x) for x in reqs), capture_output=True, text=True, timeout=1800)
+    if r.returncode != 0:
+        raise SystemExit('逐格辨識失敗：' + r.stderr[-300:])
+    cell, colvote = {}, {}
+    for x in r.stdout.splitlines():
+        if not x.strip():
+            continue
+        j = json.loads(x)
+        if 'items' in j:
+            page = int(j['id'].split(':')[1])
+            for it in j['items']:
+                m2 = re.fullmatch(r'[-−]?\d{1,3}(?:,\d{3})+|[-−]?\d+', it['text'].replace(' ', ''))
+                cand = [k for k, a in enumerate(anchors) if a['page'] == page and abs(a['cy'] - it['cy']) < 0.004]
+                if m2 and cand:
+                    k = min(cand, key=lambda k: abs(anchors[k]['cy'] - it['cy']))
+                    colvote.setdefault(k, []).append(m2.group(0).replace('−', '-'))
+            continue
+        cell[j['id']] = j['text'].strip()
+    rows, skipped = [], []
+    for i, an in enumerate(anchors):
+        g = lambda k: cell.get(f'{i}:{k}', '')
+        merchant = re.sub(r'\s+', ' ', g('mer')).strip()
+        votes = []
+        for v in range(len(amt_variants)):
+            nums = re.findall(r'[-−]?\d{1,3}(?:,\d{3})+|[-−]?\d+', g(f'amt{v}'))
+            if nums:
+                votes.append(nums[-1].replace('−', '-'))
+        for c in colvote.get(i, []):
+            votes += [c, c, c]
+        amt_txt = max(set(votes), key=lambda x: (votes.count(x), -votes.index(x))) if votes else ''
+        amt_show = '/'.join(votes)
+        card = re.sub(r'\D', '', g('card'))
+        line = f"{an['text']} | {g('d2')} | {merchant} | {amt_show} | {g('card')}"
+        if any(k in merchant for k in ('扣繳', '繳款', '已收到')):
+            skipped.append(line)
+            continue
+        if card not in ('0564', '3638') or not re.fullmatch(r'-?[\d,]+', amt_txt):
+            skipped.append('看不清楚：' + line)
+            continue
+        d1 = an['text'] if ROC_DATE.match(an['text']) else g('d1').replace(' ', '')
+        d2 = g('d2').replace(' ', '')
+        if not ROC_DATE.match(d1):
+            skipped.append('日期看不清楚：' + line)
+            continue
+        use = d2 if ('分期' in merchant and ROC_DATE.match(d2)) else d1  # 分期用入帳日
+        y, mo, da = ROC_DATE.match(use).groups()
+        date = f'{int(y) + 1911}-{mo}-{da}'
+        amount = to_int(amt_txt)
+        if '國外交易服務費' in merchant and rows and rows[-1]['date'] == date and rows[-1]['card'] == card:
+            rows[-1]['amount'] += amount
+            rows[-1]['fee'] = rows[-1].get('fee', 0) + amount
+            continue
+        rows.append({'date': date, 'amount': amount, 'merchant': merchant or '（店名辨識不到）', 'card': card,
+                     'votes': votes})
+    expected = None
+    if summary and len(summary) in (5, 6):
+        new, interest = summary[1], (summary[2] if len(summary) == 6 else 0)
+        adjust = summary[-2]
+        expected = new + interest - adjust
+    return {'bank': 'ctbc', 'month': month, 'rows': rows, 'skipped': skipped, 'statementTotal': expected,
+            'summary': summary}
 
 
 def parse(path):
@@ -140,8 +311,10 @@ def parse(path):
         return parse_esun(text)
     if '富邦' in text:
         return parse_fubon(text)
-    if '中國信託' in text or '中信' in text:
-        return parse_ctbc(text)
+    if not text.strip():  # 整份是圖片（中信）：用文字辨識
+        lo = ocr_lines(path)
+        if any('中國信託' in o['text'] for l in lo[0][:10] for o in l):
+            return parse_ctbc(lo)
     raise SystemExit('認不出是哪家銀行的帳單')
 
 
@@ -188,7 +361,7 @@ def show(st, server=None):
         tag = f"［{STATUS.get(r.get('status'), r.get('status'))}］" if server else ''
         cat = f"　{r.get('category', '')}" if server else ''
         fee = f"（含手續費 {r['fee']}）" if r.get('fee') else ''
-        print(f"  {tag}{r['date']}  {r['amount']:>7,}  {r['merchant']}{fee}{cat}")
+        print(f"  {tag}{r['date']}  {r['amount']:>7,}  {r.get('name') or r['merchant']}{fee}{cat}")
     total = sum(r['amount'] for r in st['rows'])
     if st.get('statementTotal') is not None:
         ok = total == st['statementTotal']
@@ -199,17 +372,26 @@ def show(st, server=None):
 
 
 def main():
-    if len(sys.argv) != 3 or sys.argv[1] not in ('show', 'check', 'import'):
+    args = sys.argv[1:]
+    since = None
+    if '--from' in args:  # 只送這天以後的（例：中信帳單含上個月下旬，補記時只要某月起）
+        k = args.index('--from')
+        since = args[k + 1]
+        del args[k:k + 2]
+    if len(args) != 2 or args[0] not in ('show', 'check', 'import'):
         print(__doc__)
         sys.exit(2)
-    cmd, path = sys.argv[1], Path(sys.argv[2]).expanduser()
+    cmd, path = args[0], Path(args[1]).expanduser()
     st = parse(path)
     if cmd == 'show':
         show(st)
         return
-    ok = show(st)
+    ok = show(st)  # 先用整份帳單核對總額
     if not ok:
         raise SystemExit('金額對不起來，先不送（請把這份帳單給 Claude 看）')
+    if since:
+        st['rows'] = [r for r in st['rows'] if r['date'] >= since]
+        print(f'只送 {since} 以後的 {len(st["rows"])} 筆')
     res = post(st, dry=(cmd == 'check'))
     print(res.get('message', ''))
     if res.get('rows'):
