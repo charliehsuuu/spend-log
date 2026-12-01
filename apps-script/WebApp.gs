@@ -83,43 +83,63 @@ function saveApplePayTxn_(parsed) {
 }
 
 /**
- * 帳單匯入：每筆用穩定的 ID 寫入；記過的（/meta/statementRows 有記號）跳過，
- * 所以同一份帳單重送不會重複，Charlie 在 App 刪掉的那筆也不會被補回來。
+ * 帳單匯入（只有 Claude 在 Mac 上會送，回 JSON，方便列出每一筆給 Charlie 確認）：
+ * - 每一筆標狀態：new（要新增）／matched（通知信等已經記過同一筆）／imported（這份帳單之前匯入過）
+ * - dryRun：只回清單，不寫入
+ * - 寫入時只新增 new；matched 也留記號，之後重送直接跳過；在 App 刪掉的那筆不會被補回來
  */
 function handleStatement_(body) {
   const parsed = parseStatementPayload(body);
   if (!parsed.ok) {
     console.warn(JSON.stringify({ event: 'statement_invalid', reason: parsed.reason }));
-    return textReply_('記帳失敗：' + parsed.reason);
+    return jsonReply_({ ok: false, message: '記帳失敗：' + parsed.reason });
   }
-  if (body.dryRun === true) return textReply_(`試跑成功（沒有寫入）：${parsed.rows.length} 筆`);
-
+  const dryRun = body.dryRun === true;
   const lock = LockService.getScriptLock();
-  if (!lock.tryLock(25 * 1000)) return textReply_('記帳失敗：系統忙碌，請稍後再試');
+  if (!dryRun && !lock.tryLock(25 * 1000)) return jsonReply_({ ok: false, message: '記帳失敗：系統忙碌，請稍後再試' });
   try {
     const { uid } = getSettings_();
     const userRules = loadUserRules_(uid);
     const done = fbGet_(`users/${uid}/meta/statementRows`) || {};
+    const dates = parsed.rows.map((r) => r.date).sort();
+    const existing = fbTxnsBetween_(uid, shiftDay_(dates[0], -1) + 'T00:00', shiftDay_(dates[dates.length - 1], 1) + 'T23:59');
+    const rows = matchStatementRows(parsed.rows, existing).map(({ row, match }) => ({
+      id: row.id,
+      date: row.date,
+      amount: row.amount,
+      merchant: row.merchant,
+      card: row.card,
+      category: classifyTxn(row.merchant, '', userRules).category,
+      status: done[row.id] ? 'imported' : match ? 'matched' : 'new',
+      match,
+    }));
+    const count = (st) => rows.filter((r) => r.status === st).length;
+    const summary = `新增 ${count('new')} 筆、通知信已記過 ${count('matched')} 筆、之前已匯入 ${count('imported')} 筆`;
+    if (dryRun) return jsonReply_({ ok: true, dryRun: true, message: '試跑（沒有寫入）：' + summary, rows });
+
     const updates = {};
-    let added = 0;
-    parsed.rows.forEach((r) => {
-      if (done[r.id]) return;
-      const c = classifyTxn(r.merchant, '', userRules);
-      updates[`txns/${r.id}`] = Object.assign(statementTxn(parsed.bank, parsed.month, r, c.category), { createdAt: { '.sv': 'timestamp' } });
-      updates[`meta/statementRows/${r.id}`] = true;
-      added++;
+    rows.forEach((r) => {
+      if (r.status === 'imported') return;
+      if (r.status === 'new') {
+        updates[`txns/${r.id}`] = Object.assign(statementTxn(parsed.month, r, r.category), { createdAt: { '.sv': 'timestamp' } });
+      }
+      updates[`meta/statementRows/${r.id}`] = r.match || true;
     });
-    updates[`meta/statements/${parsed.bank}_${parsed.month.replace('-', '')}`] = { importedAt: { '.sv': 'timestamp' }, rows: parsed.rows.length };
+    updates[`meta/statements/${parsed.bank}_${parsed.month.replace('-', '')}`] = { importedAt: { '.sv': 'timestamp' }, rows: rows.length, added: count('new') };
     fbPatch_(`users/${uid}`, updates); // 一次寫入，不會只寫一半
-    const skipped = parsed.rows.length - added;
-    console.log(JSON.stringify({ event: 'statement_saved', bank: parsed.bank, added, skipped }));
-    return textReply_(`已記帳 ${added} 筆` + (skipped ? `（另 ${skipped} 筆之前已記過）` : ''));
+    console.log(JSON.stringify({ event: 'statement_saved', bank: parsed.bank, added: count('new'), matched: count('matched'), imported: count('imported') }));
+    return jsonReply_({ ok: true, message: '已記帳：' + summary, rows });
   } catch (err) {
     console.error(JSON.stringify({ event: 'statement_error', reason: String((err && err.message) || err).slice(0, 300) }));
-    return textReply_('記帳失敗：寫入錯誤');
+    return jsonReply_({ ok: false, message: '記帳失敗：寫入錯誤' });
   } finally {
-    lock.releaseLock();
+    if (!dryRun) lock.releaseLock();
   }
+}
+
+/** 帳單匯入的回覆（給 Mac 上的程式讀，不給捷徑） */
+function jsonReply_(obj) {
+  return ContentService.createTextOutput(JSON.stringify(obj)).setMimeType(ContentService.MimeType.JSON);
 }
 
 /** 回一句純文字給捷徑（捷徑直接把它顯示成通知） */

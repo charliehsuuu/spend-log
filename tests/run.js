@@ -12,7 +12,7 @@ for (const f of ['Parser.gs', 'SenderCheck.gs', 'Classify.gs', 'ApplePay.gs', 'M
 }
 const { parseCtbcHtml, verifyCtbcSender, classifyTxn, toFirebaseKey } = ctx;
 const { parseApplePayPayload, cardFromName, safeEqual, findMergeCandidate, shiftMinutes, mergePatchForApplePay, mergePatchForEmail } = ctx;
-const { recurringDueDate, recurringDue, lastDayOfMonth, parseStatementPayload, statementTxn } = ctx;
+const { recurringDueDate, recurringDue, recurringBackfill, lastDayOfMonth, parseStatementPayload, statementTxn, matchStatementRows } = ctx;
 const plain = (x) => JSON.parse(JSON.stringify(x)); // 跨 vm 的物件轉成一般物件再比較
 
 let passed = 0;
@@ -343,7 +343,7 @@ test('正常的帳單：每筆有穩定的 ID；同一天同金額同店名的�
 });
 test('帳單的一筆 → 交易：玉山卡、帳單匯入、中午 12 點', () => {
   const r = plain(parseStatementPayload(stmt([{ date: '2026-10-05', amount: 3200, merchant: '測試人壽保險費' }]))).rows[0];
-  const t = plain(statementTxn('esun', '2026-10', r, '保險'));
+  const t = plain(statementTxn('2026-10', r, '保險'));
   assert.deepStrictEqual(t, { date: '2026-10-05T12:00', amount: 3200, merchant: '測試人壽保險費', merchantRaw: '測試人壽保險費', category: '保險', card: 'esun', source: 'statement', storeType: '', txnType: '', note: '', merged: false, statementMonth: '2026-10' });
 });
 test('資料有問題就整批不收', () => {
@@ -357,6 +357,43 @@ test('資料有問題就整批不收', () => {
   assert.strictEqual(bad([{ date: '2026-10-05', amount: 2000000, merchant: 'A' }]), false);
   assert.strictEqual(bad([{ date: '2026-10-05', amount: 1, merchant: '  ' }]), false);
   assert.strictEqual(bad(new Array(201).fill({ date: '2026-10-05', amount: 1, merchant: 'A' })), false);
+});
+test('補記：設定從 12 月開始，補 9～11 月月底；記過的、還沒到的不補', () => {
+  const items = { loan1: mortgage };
+  const b = plain(recurringBackfill(items, '2026-09', '2026-12-01', {}));
+  assert.deepStrictEqual(b.map((d) => d.txn.date), ['2026-09-30T12:00', '2026-10-31T12:00', '2026-11-30T12:00']);
+  assert.deepStrictEqual(b.map((d) => d.txnId), ['r_loan1_202609', 'r_loan1_202610', 'r_loan1_202611']);
+  assert.strictEqual(recurringBackfill(items, '2026-09', '2026-12-01', { loan1_202610: true }).length, 2);
+  assert.strictEqual(recurringBackfill(items, '2026-12', '2026-12-31', {}).length, 0); // 12 月起交給每小時的自動記帳
+  assert.strictEqual(recurringBackfill(items, '2026-09', '2026-10-15', {}).length, 1); // 10/31 還沒到
+});
+test('中信帳單：每筆要帶卡別（0564／3638），ID 含卡別；富邦卡固定 fubon_card', () => {
+  const c = plain(parseStatementPayload({ bank: 'ctbc', month: '2026-09', rows: [{ date: '2026-09-03', amount: 120, merchant: '測試店', card: '0564' }] }));
+  assert.strictEqual(c.ok, true);
+  assert.ok(/^s_0564_20260903_120_/.test(c.rows[0].id));
+  assert.strictEqual(plain(parseStatementPayload({ bank: 'ctbc', month: '2026-09', rows: [{ date: '2026-09-03', amount: 120, merchant: '測試店' }] })).ok, false);
+  assert.strictEqual(plain(parseStatementPayload({ bank: 'ctbc', month: '2026-09', rows: [{ date: '2026-09-03', amount: 120, merchant: '測試店', card: '9999' }] })).ok, false);
+  const f = plain(parseStatementPayload({ bank: 'fubon', month: '2026-11', rows: [{ date: '2026-10-10', amount: 3714, merchant: '測試量販店' }] }));
+  assert.strictEqual(f.rows[0].card, 'fubon_card');
+  assert.strictEqual(plain(statementTxn('2026-11', f.rows[0], '購物')).card, 'fubon_card');
+});
+test('跟 App 裡已記的比對：同卡、同金額、差 1 天內才算同一筆；每筆只配一次', () => {
+  const rows = plain(parseStatementPayload({ bank: 'ctbc', month: '2026-10', rows: [
+    { date: '2026-10-05', amount: 95, merchant: '店A', card: '0564' },
+    { date: '2026-10-05', amount: 95, merchant: '店A', card: '0564' },
+    { date: '2026-10-06', amount: 300, merchant: '店B', card: '0564' },
+    { date: '2026-10-07', amount: 500, merchant: '店C', card: '3638' },
+    { date: '2026-10-08', amount: 60, merchant: '店D', card: '0564' },
+  ] })).rows;
+  const existing = [
+    { id: 'e_1', date: '2026-10-05T08:50', amount: 95, card: '0564', source: 'email' },
+    { id: 'e_2', date: '2026-10-07T12:00', amount: 300, card: '0564', source: 'email' }, // 差 1 天 → 算
+    { id: 'e_3', date: '2026-10-07T19:00', amount: 500, card: '0564', source: 'email' }, // 卡別不同 → 不算
+    { id: 'r_1', date: '2026-10-08T12:00', amount: 60, card: '0564', source: 'recurring' }, // 固定支出不算
+    { id: 'a_1', date: '2026-10-11T09:00', amount: 60, card: '0564', source: 'applepay' }, // 差 3 天 → 不算
+  ];
+  const m = plain(matchStatementRows(rows, existing)).map((x) => x.match);
+  assert.deepStrictEqual(m, ['e_1', null, 'e_2', null, null]);
 });
 test('新分類：保費歸「保險」', () => {
   assert.strictEqual(classifyTxn('國泰人壽保險費', '', [], { '保險': ['人壽', '保險'] }).category, '保險');

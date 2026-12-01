@@ -84,6 +84,29 @@ function shiftMonthYm_(ym, delta) {
   return `${Math.floor(t / 12)}-${String((t % 12) + 1).padStart(2, '0')}`;
 }
 
+/**
+ * 第 7 步（第 3.5 階段）：補記固定支出 2026/09 起、到各項目開始自動記的前一個月（2026/12/01 Charlie 要補 9～11 月）。
+ * 金額、日期照 Firebase 裡的設定；記過的不會重複。
+ */
+function step7_backfillRecurring() {
+  const { uid } = getSettings_();
+  const items = fbGet_(`users/${uid}/recurring`) || {};
+  const done = fbGet_(`users/${uid}/meta/recurringDone`) || {};
+  const list = recurringBackfill(items, '2026-09', taipeiNow_().slice(0, 10), done);
+  if (!list.length) {
+    console.log('沒有需要補記的固定支出');
+    return 0;
+  }
+  const updates = {};
+  list.forEach((d) => {
+    updates[`txns/${d.txnId}`] = Object.assign({}, d.txn, { createdAt: { '.sv': 'timestamp' } });
+    updates[`meta/recurringDone/${d.key}`] = true;
+  });
+  fbPatch_(`users/${uid}`, updates);
+  console.log(`✅ 已補記 ${list.length} 筆：` + list.map((d) => `${d.txn.date.slice(0, 10)} ${d.txn.merchant}`).join('、'));
+  return list.length;
+}
+
 /** 停用自動匯入 */
 function stopHourlyTrigger() {
   const n = removeImportTriggers_();

@@ -8,7 +8,7 @@
  * 上半部是純函式（可在電腦上用 node 測試），runRecurring_ 才會讀寫 Firebase。
  */
 
-const RECURRING_CARDS = ['cash', '0564', '3638', 'esun', 'fubon'];
+const RECURRING_CARDS = ['cash', '0564', '3638', 'esun', 'fubon', 'fubon_card'];
 
 /** 'YYYY-MM' 這個月有幾天 */
 function lastDayOfMonth(ym) {
@@ -67,31 +67,60 @@ function recurringDue(items, today, done) {
     if (!r) return;
     [prevMonth(ym), ym].forEach((m) => {
       if (m < r.startMonth) return;
-      const due = recurringDueDate(r.day, m);
-      if (due > today) return;
-      const key = `${r.id}_${m.replace('-', '')}`;
-      if (done && done[key]) return;
-      out.push({
-        key,
-        txnId: `r_${key}`,
-        txn: {
-          date: `${due}T12:00`,
-          amount: r.amount,
-          merchant: r.name,
-          merchantRaw: r.name,
-          category: r.category,
-          card: r.card,
-          source: 'recurring',
-          storeType: '',
-          txnType: '',
-          note: '',
-          merged: false,
-          recurringId: r.id,
-        },
-      });
+      const d = recurringEntry_(r, m, today, done);
+      if (d) out.push(d);
     });
   });
   return out;
+}
+
+/**
+ * 補記 startMonth 之前的月份（例：設定從 12 月開始，但想補 9～11 月）。
+ * 從 fromMonth 補到 startMonth 的前一個月，日期還沒到的、記過的都跳過。
+ */
+function recurringBackfill(items, fromMonth, today, done) {
+  const out = [];
+  if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(String(fromMonth))) return out;
+  Object.keys(items || {}).forEach((id) => {
+    const r = normalizeRecurring(id, items[id]);
+    if (!r) return;
+    for (let m = fromMonth; m < r.startMonth; m = nextMonth_(m)) {
+      const d = recurringEntry_(r, m, today, done);
+      if (d) out.push(d);
+    }
+  });
+  return out;
+}
+
+function nextMonth_(ym) {
+  const [y, m] = String(ym).split('-').map(Number);
+  return m === 12 ? `${y + 1}-01` : `${y}-${String(m + 1).padStart(2, '0')}`;
+}
+
+/** 某項固定支出在某個月要記的那一筆；日期還沒到或已經記過 → null */
+function recurringEntry_(r, m, today, done) {
+  const due = recurringDueDate(r.day, m);
+  if (due > today) return null;
+  const key = `${r.id}_${m.replace('-', '')}`;
+  if (done && done[key]) return null;
+  return {
+    key,
+    txnId: `r_${key}`,
+    txn: {
+      date: `${due}T12:00`,
+      amount: r.amount,
+      merchant: r.name,
+      merchantRaw: r.name,
+      category: r.category,
+      card: r.card,
+      source: 'recurring',
+      storeType: '',
+      txnType: '',
+      note: '',
+      merged: false,
+      recurringId: r.id,
+    },
+  };
 }
 
 /** 由 importFromGmail 每小時呼叫（已經拿到 script lock）。回傳這次記了幾筆。 */

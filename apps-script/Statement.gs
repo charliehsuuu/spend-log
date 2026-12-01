@@ -1,12 +1,20 @@
 /**
  * 信用卡帳單匯入（SPEC 第 4.2 節）。
- * 玉山帳單 PDF 有密碼，Apps Script 打不開，所以流程是：
+ * 帳單 PDF 有密碼，Apps Script 打不開，所以流程是：
  *   Claude 從 Gmail 下載 PDF → Charlie 在 Mac 上自己輸入密碼、另存一份沒密碼的 →
- *   Claude 用 tools/esun_statement.py 讀出每筆消費、給 Charlie 確認 → 送到 doPost（action: 'statement'）。
- * 這裡只檢查資料、產生穩定的交易 ID。純函式，可在電腦上用 node 測試。
+ *   Claude 用 tools/statements.py 讀出每筆消費、給 Charlie 確認 → 送到 doPost（action: 'statement'）。
+ * 不重複記：
+ *   - 同一份帳單重送：交易 ID 穩定，記過的有記號（/meta/statementRows）。
+ *   - 通知信／Apple Pay／手動已經記過的同一筆消費：同一張卡、同金額、日期差 1 天內 → 跳過（matchStatementRows）。
+ * 這裡都是純函式，可在電腦上用 node 測試。
  */
 
-const STATEMENT_BANKS = { esun: { card: 'esun', label: '玉山' } };
+/** 每家銀行的卡別：中信帳單有兩張卡，每一筆要帶 card；其他銀行固定一張 */
+const STATEMENT_BANKS = {
+  esun: { label: '玉山', card: 'esun' },
+  fubon: { label: '富邦', card: 'fubon_card' },
+  ctbc: { label: '中信', cards: ['0564', '3638'] },
+};
 const STATEMENT_MAX_ROWS = 200;
 
 /** 32-bit FNV-1a 雜湊（8 位 16 進位）：只用來讓同一筆消費的 ID 每次都一樣，不是加密 */
@@ -26,16 +34,24 @@ function isRealDate_(d) {
   return t.getUTCFullYear() === y && t.getUTCMonth() === m - 1 && t.getUTCDate() === dd;
 }
 
+const dayNum_ = (d) => Date.UTC(+d.slice(0, 4), +d.slice(5, 7) - 1, +d.slice(8, 10)) / 86400000;
+
+/** 'YYYY-MM-DD' 加減天數 */
+function shiftDay_(d, n) {
+  return new Date((dayNum_(d) + n) * 86400000).toISOString().slice(0, 10);
+}
+
 /**
- * @param {Object} body  { bank: 'esun', month: 'YYYY-MM', rows: [{ date: 'YYYY-MM-DD', amount: number, merchant: string }] }
- *   amount 是台幣整數；退款是負數。
- * @return {{ok: true, bank: string, month: string, rows: {id: string, date: string, amount: number, merchant: string}[]} | {ok: false, reason: string}}
- *   ID = s_{銀行}_{日期}_{金額}_{店名雜湊}_{同樣三項的第幾筆}：同一份帳單重送，ID 都一樣，不會重複記。
+ * @param {Object} body  { bank: 'esun'|'fubon'|'ctbc', month: 'YYYY-MM', rows: [{ date: 'YYYY-MM-DD', amount: number, merchant: string, card?: '0564'|'3638' }] }
+ *   date 用刷卡（消費）那天；amount 是台幣整數，退款是負數；中信每一筆要帶 card。
+ * @return {{ok: true, bank: string, month: string, rows: {id, date, amount, merchant, card}[]} | {ok: false, reason: string}}
+ *   ID = s_{卡別}_{日期}_{金額}_{店名雜湊}_{同樣這幾項的第幾筆}：同一份帳單重送，ID 都一樣。
  */
 function parseStatementPayload(body) {
   const b = body && typeof body === 'object' ? body : {};
   const fail = (reason) => ({ ok: false, reason });
-  if (!Object.prototype.hasOwnProperty.call(STATEMENT_BANKS, b.bank)) return fail('不支援的銀行');
+  const bank = Object.prototype.hasOwnProperty.call(STATEMENT_BANKS, b.bank) ? STATEMENT_BANKS[b.bank] : null;
+  if (!bank) return fail('不支援的銀行');
   if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(String(b.month))) return fail('帳單月份格式不對');
   if (!Array.isArray(b.rows) || !b.rows.length) return fail('沒有任何一筆');
   if (b.rows.length > STATEMENT_MAX_ROWS) return fail('筆數太多');
@@ -50,23 +66,51 @@ function parseStatementPayload(body) {
     if (!Number.isFinite(amount) || amount === 0 || Math.abs(amount) > 1000000) return fail(`第 ${i + 1} 筆金額不對`);
     const merchant = cleanText_(r.merchant, 100);
     if (!merchant) return fail(`第 ${i + 1} 筆沒有店名`);
-    const base = `s_${b.bank}_${date.replace(/-/g, '')}_${amount < 0 ? 'n' + -amount : amount}_${fnv1a8_(merchant)}`;
+    const card = bank.cards ? (bank.cards.indexOf(String(r.card)) >= 0 ? String(r.card) : '') : bank.card;
+    if (!card) return fail(`第 ${i + 1} 筆卡別不對`);
+    const base = `s_${card}_${date.replace(/-/g, '')}_${amount < 0 ? 'n' + -amount : amount}_${fnv1a8_(merchant)}`;
     const k = seen[base] || 0;
     seen[base] = k + 1;
-    rows.push({ id: `${base}_${k}`, date, amount, merchant });
+    rows.push({ id: `${base}_${k}`, date, amount, merchant, card });
   }
   return { ok: true, bank: b.bank, month: b.month, rows };
 }
 
+/**
+ * 帳單的每一筆，找 App 裡是不是已經有同一筆消費（通知信、Apple Pay、手動記的）：
+ * 同一張卡、同金額、日期差 1 天內；每筆既有交易只配一次，日期最接近的優先。
+ * @param {{id, date, amount, card}[]} rows      parseStatementPayload 的 rows
+ * @param {{id, date, amount, card, source}[]} existing  這段期間 App 裡的交易
+ * @return {{row: Object, match: string|null}[]}  match = 配到的既有交易 id
+ */
+function matchStatementRows(rows, existing) {
+  const used = {};
+  const pool = (existing || []).filter((t) => t && t.id && t.source !== 'recurring' && t.source !== 'statement');
+  return rows.map((row) => {
+    let best = null;
+    let bestDiff = Infinity;
+    pool.forEach((t) => {
+      if (used[t.id] || t.card !== row.card || Math.round(Number(t.amount)) !== row.amount) return;
+      const diff = Math.abs(dayNum_(String(t.date).slice(0, 10)) - dayNum_(row.date));
+      if (diff <= 1 && diff < bestDiff) {
+        best = t;
+        bestDiff = diff;
+      }
+    });
+    if (best) used[best.id] = true;
+    return { row, match: best ? best.id : null };
+  });
+}
+
 /** 帳單的一筆 → 要寫進 Firebase 的交易（createdAt 由呼叫端加） */
-function statementTxn(bank, month, row, category) {
+function statementTxn(month, row, category) {
   return {
     date: `${row.date}T12:00`,
     amount: row.amount,
     merchant: row.merchant,
     merchantRaw: row.merchant,
     category,
-    card: STATEMENT_BANKS[bank].card,
+    card: row.card,
     source: 'statement',
     storeType: '',
     txnType: '',
