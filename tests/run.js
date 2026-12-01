@@ -7,11 +7,12 @@ const vm = require('vm');
 const assert = require('assert');
 
 const ctx = vm.createContext({ console });
-for (const f of ['Parser.gs', 'SenderCheck.gs', 'Classify.gs', 'ApplePay.gs', 'Merge.gs']) {
+for (const f of ['Parser.gs', 'SenderCheck.gs', 'Classify.gs', 'ApplePay.gs', 'Merge.gs', 'Recurring.gs', 'Statement.gs']) {
   vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'apps-script', f), 'utf8'), ctx, { filename: f });
 }
 const { parseCtbcHtml, verifyCtbcSender, classifyTxn, toFirebaseKey } = ctx;
 const { parseApplePayPayload, cardFromName, safeEqual, findMergeCandidate, shiftMinutes, mergePatchForApplePay, mergePatchForEmail } = ctx;
+const { recurringDueDate, recurringDue, lastDayOfMonth, parseStatementPayload, statementTxn } = ctx;
 const plain = (x) => JSON.parse(JSON.stringify(x)); // 跨 vm 的物件轉成一般物件再比較
 
 let passed = 0;
@@ -286,6 +287,79 @@ test('Apple Pay 晚到、併進既有的 Email 交易：店名換成 Apple Pay �
   const email = { merchant: '連支＊餐廳', merchantRaw: '連支＊餐廳', category: '其他' };
   const p = plain(mergePatchForEmail(email, { merchant: '摩斯漢堡 測試店' }, '餐飲'));
   assert.deepStrictEqual(p, { merchant: '摩斯漢堡 測試店', merchantRaw: '摩斯漢堡 測試店', emailMerchant: '連支＊餐廳', merged: true, category: '餐飲' });
+});
+
+console.log('\nRecurring（固定支出）');
+const mortgage = { name: '測試房貸', amount: 10000, day: 'end', category: '房貸', card: 'fubon', startMonth: '2026-12', active: true };
+test('月底：大月、小月、2 月、閏年', () => {
+  assert.strictEqual(recurringDueDate('end', '2026-12'), '2026-12-31');
+  assert.strictEqual(recurringDueDate('end', '2027-04'), '2027-04-30');
+  assert.strictEqual(recurringDueDate('end', '2027-02'), '2027-02-28');
+  assert.strictEqual(recurringDueDate('end', '2028-02'), '2028-02-29');
+  assert.strictEqual(recurringDueDate(31, '2027-02'), '2027-02-28');
+  assert.strictEqual(recurringDueDate(5, '2027-01'), '2027-01-05');
+  assert.strictEqual(lastDayOfMonth('2026-11'), 30);
+});
+test('還沒到月底不記；月底當天記一筆', () => {
+  assert.strictEqual(recurringDue({ loan1: mortgage }, '2026-12-30', {}).length, 0);
+  const due = plain(recurringDue({ loan1: mortgage }, '2026-12-31', {}));
+  assert.strictEqual(due.length, 1);
+  assert.strictEqual(due[0].txnId, 'r_loan1_202612');
+  assert.deepStrictEqual(due[0].txn, { date: '2026-12-31T12:00', amount: 10000, merchant: '測試房貸', merchantRaw: '測試房貸', category: '房貸', card: 'fubon', source: 'recurring', storeType: '', txnType: '', note: '', merged: false, recurringId: 'loan1' });
+});
+test('記過的不再記（刪掉交易也不補回來）；漏跑時隔月補上個月的', () => {
+  assert.strictEqual(recurringDue({ loan1: mortgage }, '2026-12-31', { loan1_202612: true }).length, 0);
+  const late = plain(recurringDue({ loan1: mortgage }, '2027-01-02', {}));
+  assert.deepStrictEqual(late.map((d) => d.txnId), ['r_loan1_202612']);
+});
+test('不補 startMonth 之前的月份；停用、金額不對、分類不認得的處理', () => {
+  assert.strictEqual(recurringDue({ loan1: mortgage }, '2026-12-01', {}).length, 0); // 11 月在 startMonth 之前
+  assert.strictEqual(recurringDue({ x: Object.assign({}, mortgage, { active: false }) }, '2026-12-31', {}).length, 0);
+  assert.strictEqual(recurringDue({ x: Object.assign({}, mortgage, { amount: 0 }) }, '2026-12-31', {}).length, 0);
+  assert.strictEqual(recurringDue({ x: Object.assign({}, mortgage, { startMonth: '' }) }, '2026-12-31', {}).length, 0);
+  const odd = plain(recurringDue({ x: Object.assign({}, mortgage, { category: '亂寫', card: '??' }) }, '2026-12-31', {}));
+  assert.strictEqual(odd[0].txn.category, '其他');
+  assert.strictEqual(odd[0].txn.card, 'cash');
+});
+
+console.log('\nStatement（帳單匯入）');
+const stmt = (rows, extra) => Object.assign({ action: 'statement', bank: 'esun', month: '2026-10', rows }, extra || {});
+test('正常的帳單：每筆有穩定的 ID；同一天同金額同店名的兩筆各自不同', () => {
+  const rows = [
+    { date: '2026-10-05', amount: 3200, merchant: '測試人壽保險費' },
+    { date: '2026-10-05', amount: 3200, merchant: '測試人壽保險費' },
+    { date: '2026-10-20', amount: -150, merchant: '測試退款' },
+  ];
+  const a = plain(parseStatementPayload(stmt(rows)));
+  const b = plain(parseStatementPayload(stmt(rows)));
+  assert.strictEqual(a.ok, true);
+  assert.deepStrictEqual(a, b);
+  assert.strictEqual(a.rows.length, 3);
+  assert.notStrictEqual(a.rows[0].id, a.rows[1].id);
+  assert.ok(/^s_esun_20261005_3200_[0-9a-f]{8}_0$/.test(a.rows[0].id), a.rows[0].id);
+  assert.ok(/_1$/.test(a.rows[1].id));
+  assert.ok(/^s_esun_20261020_n150_/.test(a.rows[2].id));
+  assert.ok(!/[.#$\[\]\/]/.test(a.rows.map((r) => r.id).join('')), 'ID 不能有 Firebase 不允許的字元');
+});
+test('帳單的一筆 → 交易：玉山卡、帳單匯入、中午 12 點', () => {
+  const r = plain(parseStatementPayload(stmt([{ date: '2026-10-05', amount: 3200, merchant: '測試人壽保險費' }]))).rows[0];
+  const t = plain(statementTxn('esun', '2026-10', r, '保險'));
+  assert.deepStrictEqual(t, { date: '2026-10-05T12:00', amount: 3200, merchant: '測試人壽保險費', merchantRaw: '測試人壽保險費', category: '保險', card: 'esun', source: 'statement', storeType: '', txnType: '', note: '', merged: false, statementMonth: '2026-10' });
+});
+test('資料有問題就整批不收', () => {
+  const bad = (rows, extra) => plain(parseStatementPayload(stmt(rows, extra))).ok;
+  assert.strictEqual(bad([{ date: '2026-10-05', amount: 1, merchant: 'A' }], { bank: 'ctbc' }), false);
+  assert.strictEqual(bad([{ date: '2026-10-05', amount: 1, merchant: 'A' }], { month: '2026-13' }), false);
+  assert.strictEqual(bad([]), false);
+  assert.strictEqual(bad([{ date: '2026-02-30', amount: 1, merchant: 'A' }]), false);
+  assert.strictEqual(bad([{ date: '2026-10-05', amount: '1', merchant: 'A' }]), false);
+  assert.strictEqual(bad([{ date: '2026-10-05', amount: 0, merchant: 'A' }]), false);
+  assert.strictEqual(bad([{ date: '2026-10-05', amount: 2000000, merchant: 'A' }]), false);
+  assert.strictEqual(bad([{ date: '2026-10-05', amount: 1, merchant: '  ' }]), false);
+  assert.strictEqual(bad(new Array(201).fill({ date: '2026-10-05', amount: 1, merchant: 'A' })), false);
+});
+test('新分類：保費歸「保險」', () => {
+  assert.strictEqual(classifyTxn('國泰人壽保險費', '', [], { '保險': ['人壽', '保險'] }).category, '保險');
 });
 
 console.log(`\n${passed} 通過，${failed} 失敗`);

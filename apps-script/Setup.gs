@@ -61,6 +61,29 @@ function step5_testApplePayFlow() {
   return ok;
 }
 
+/** 第 6 步（第 3.5 階段）：列出每項固定支出下一次自動記帳的日期（只讀，不寫入） */
+function step6_checkRecurring() {
+  const { uid } = getSettings_();
+  const items = fbGet_(`users/${uid}/recurring`) || {};
+  const today = taipeiNow_().slice(0, 10);
+  const lines = Object.keys(items).map((id) => {
+    const r = normalizeRecurring(id, items[id]);
+    if (!r) return `・${id}：停用或資料不完整，不會自動記`;
+    let ym = r.startMonth > today.slice(0, 7) ? r.startMonth : today.slice(0, 7);
+    let due = recurringDueDate(r.day, ym);
+    if (due < today) due = recurringDueDate(r.day, shiftMonthYm_(ym, 1));
+    return `・${r.name} ${r.amount} 元（${r.category}）→ 下一次 ${due}`;
+  });
+  console.log(lines.length ? '固定支出：\n' + lines.join('\n') : '還沒有任何固定支出');
+  return lines;
+}
+
+function shiftMonthYm_(ym, delta) {
+  const [y, m] = ym.split('-').map(Number);
+  const t = y * 12 + (m - 1) + delta;
+  return `${Math.floor(t / 12)}-${String((t % 12) + 1).padStart(2, '0')}`;
+}
+
 /** 停用自動匯入 */
 function stopHourlyTrigger() {
   const n = removeImportTriggers_();

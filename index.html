@@ -109,6 +109,14 @@ input { font: inherit; color: inherit; font-size: 16px; }
 .rule-list li:last-child { border-bottom: 0; }
 .rule-list .kw { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
 .rule-list .arrow { color: var(--muted); }
+.rec-form { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 12px; }
+.rec-form #rec-name { grid-column: 1 / -1; }
+.rec-actions { grid-column: 1 / -1; display: flex; gap: 8px; justify-content: flex-end; }
+.rec-main { flex: 1; min-width: 0; display: flex; flex-direction: column; align-items: flex-start; text-align: left; gap: 1px; }
+.rec-main .note { font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
+.rule-list li.editing { background: var(--surface2); border-radius: 8px; }
+.rec-amt { display: flex; flex-direction: column; align-items: flex-end; white-space: nowrap; }
+.rec-amt small { font-size: 12px; color: var(--muted); }
 .check { display: flex; align-items: flex-start; gap: 8px; margin: 10px 4px 0; font-size: 15px; }
 .check input { width: 20px; height: 20px; margin-top: 1px; accent-color: var(--accent); flex: none; }
 .acct { display: flex; align-items: center; gap: 12px; }
@@ -140,8 +148,8 @@ input { font: inherit; color: inherit; font-size: 16px; }
 .cat-btn { display: flex; flex-direction: column; align-items: center; gap: 1px; padding: 7px 2px; border-radius: 14px; background: var(--surface); border: 2px solid transparent; font-size: 12px; line-height: 1.3; }
 .cat-btn .e { font-size: 22px; }
 .cat-btn.on { border-color: var(--c); background: color-mix(in srgb, var(--c) 18%, var(--surface)); font-weight: 700; }
-.seg { display: flex; background: var(--surface2); border-radius: 12px; padding: 3px; gap: 3px; }
-.seg button { flex: 1; padding: 8px 4px; border-radius: 9px; font-size: 14px; color: var(--muted); }
+.seg { display: flex; flex-wrap: wrap; background: var(--surface2); border-radius: 12px; padding: 3px; gap: 3px; }
+.seg button { flex: 1 1 30%; padding: 8px 4px; border-radius: 9px; font-size: 14px; color: var(--muted); }
 .seg button.on { background: var(--surface); color: var(--text); font-weight: 700; box-shadow: 0 1px 3px rgba(0, 0, 0, .08); }
 .field { display: block; margin-top: 12px; }
 .field > span { display: block; font-size: 13px; color: var(--muted); margin: 0 4px 4px; }
@@ -237,6 +245,22 @@ input { font: inherit; color: inherit; font-size: 16px; }
         <button class="btn btn-solid" type="submit">新增</button>
       </form>
       <ul id="rule-list" class="rule-list"></ul>
+    </div>
+    <div class="card">
+      <h3 class="card-title">固定支出</h3>
+      <p class="note">每個月到了日期自動記一筆（例如房貸）。金額每月不同的（例如利息），請按＋自己記。點一項可以修改。</p>
+      <ul id="rec-list" class="rule-list"></ul>
+      <form id="rec-form" class="rec-form" autocomplete="off">
+        <input id="rec-name" class="input" placeholder="名稱，例：房貸" maxlength="40" aria-label="名稱">
+        <input id="rec-amount" class="input num" type="number" inputmode="numeric" min="1" step="1" placeholder="金額" aria-label="金額">
+        <select id="rec-day" class="input" aria-label="每月幾號"></select>
+        <select id="rec-cat" class="input" aria-label="分類"></select>
+        <select id="rec-card" class="input" aria-label="付款方式"></select>
+        <div class="rec-actions">
+          <button type="button" id="rec-cancel" class="btn" hidden>取消修改</button>
+          <button type="submit" id="rec-submit" class="btn btn-solid">新增</button>
+        </div>
+      </form>
     </div>
     <div class="card">
       <h3 class="card-title">匯出</h3>
@@ -335,7 +359,7 @@ const firebaseConfig = {
   appId: '1:833479142427:web:1d2bb46bbb4e5093065cbe',
 };
 
-const APP_VERSION = '1.2.0';
+const APP_VERSION = '1.3.0';
 const TZ = 'Asia/Taipei';
 
 const CATEGORIES = [
@@ -348,6 +372,9 @@ const CATEGORIES = [
   { id: '數位／訂閱', emoji: '📱', color: '#4f7c8a' },
   { id: '分期', emoji: '💳', color: '#a0785a' },
   { id: '醫療', emoji: '💊', color: '#c35f5f' },
+  { id: '房貸', emoji: '🏠', color: '#46628f' },
+  { id: '保險', emoji: '🛡️', color: '#3d9a8b' },
+  { id: '利息', emoji: '💸', color: '#9c5d8f' },
   { id: '其他', emoji: '📦', color: '#b5a99a' },
 ];
 const CAT = Object.fromEntries(CATEGORIES.map((c) => [c.id, c]));
@@ -357,6 +384,8 @@ const CARDS = [
   { id: 'cash', label: '現金' },
   { id: '0564', label: 'LINE Pay 0564' },
   { id: '3638', label: '中油 3638' },
+  { id: 'esun', label: '玉山卡' },
+  { id: 'fubon', label: '富邦（匯款）' },
 ];
 const cardLabel = (id) => (CARDS.find((c) => c.id === id) || { label: id || '【待補】' }).label;
 /** 交易的付款方式文字：Apple Pay 卡別不明時顯示「【待補】原始卡名」 */
@@ -380,7 +409,11 @@ const SOURCES = {
   email: { icon: '✉️', label: 'Email 匯入' },
   applepay: { icon: '🍎', label: 'Apple Pay' },
   manual: { icon: '✋', label: '手動記帳' },
+  recurring: { icon: '🔁', label: '固定支出' },
+  statement: { icon: '🧾', label: '帳單匯入' },
 };
+/** 金額、時間、付款方式可以在 App 裡改的來源（銀行來的資料不給改） */
+const EDITABLE_SOURCES = ['manual', 'recurring'];
 const srcOf = (id) => SOURCES[id] || { icon: '❔', label: id || '未知來源' };
 
 // ===== 小工具 =====
@@ -446,6 +479,9 @@ const state = {
   pendingError: '',
   rules: [],
   rulesUnsub: null,
+  recurring: [],
+  recUnsub: null,
+  recEditing: null,
 };
 let auth, db, chart;
 let chartEmpty = true;
@@ -499,6 +535,7 @@ function start() {
   onAuthStateChanged(auth, (user) => {
     stopListening();
     stopRules();
+    stopRecurring();
     state.loaded = false;
     state.txns = [];
     if (!user) {
@@ -539,6 +576,7 @@ function denyAccess() {
   state.pendingError = `這個帳號${email ? `（${email}）` : ''}沒有使用權限。\n請改用授權的 Google 帳號登入。`;
   stopListening();
   stopRules();
+  stopRecurring();
   signOut(auth);
 }
 
@@ -577,6 +615,7 @@ function listenMonth() {
       state.loaded = true;
       showScreen('app');
       if (!state.rulesUnsub) listenRules();
+      if (!state.recUnsub) listenRecurring();
     }
     render();
   }, (err) => {
@@ -657,7 +696,130 @@ function upsertRule(keyword, category) {
 }
 
 /** 編輯畫面的「以後這家店都歸這類」：只給銀行／Apple Pay 來的、店名沒被遮的交易 */
-const ruleKeywordFor = (t) => (t.source !== 'manual' && t.merchantRaw && !isMasked(t.merchantRaw) ? t.merchantRaw : '');
+const ruleKeywordFor = (t) => (!EDITABLE_SOURCES.includes(t.source) && t.merchantRaw && !isMasked(t.merchantRaw) ? t.merchantRaw : '');
+
+// ===== 固定支出（SPEC 第 3.5 節；Apps Script 每小時檢查，到了日期就記一筆）=====
+const recRef = () => ref(db, `users/${state.user.uid}/recurring`);
+const recDayText = (day) => (day === 'end' ? '每月月底' : `每月 ${day} 號`);
+
+function lastDayOf(ym) {
+  const [y, m] = ym.split('-').map(Number);
+  return new Date(Date.UTC(y, m, 0)).getUTCDate();
+}
+/** 某個月的入帳日（跟 Apps Script 的 recurringDueDate 一樣：超過當月天數就用最後一天） */
+function recDueDate(day, ym) {
+  const last = lastDayOf(ym);
+  const d = day === 'end' ? last : Math.min(last, Math.max(1, Math.floor(Number(day)) || 1));
+  return `${ym}-${String(d).padStart(2, '0')}`;
+}
+/** 下一次自動記帳的日期（今天也算） */
+function recNextDue(r) {
+  const today = taipeiNow().slice(0, 10);
+  const ym = r.startMonth > ymOf(today) ? r.startMonth : ymOf(today);
+  const due = recDueDate(r.day, ym);
+  return due >= today ? due : recDueDate(r.day, shiftMonth(ym, 1));
+}
+
+function listenRecurring() {
+  stopRecurring();
+  state.recUnsub = onValue(recRef(), (snap) => {
+    const list = [];
+    snap.forEach((child) => {
+      const r = child.val() || {};
+      if (!r.name) return;
+      list.push({
+        id: child.key,
+        name: String(r.name),
+        amount: Math.round(Number(r.amount) || 0),
+        day: r.day === 'end' ? 'end' : Math.floor(Number(r.day)) || 1,
+        category: String(r.category || '其他'),
+        card: String(r.card || 'cash'),
+        startMonth: String(r.startMonth || ''),
+        active: r.active !== false,
+      });
+    });
+    list.sort((a, b) => a.name.localeCompare(b.name, 'zh-Hant'));
+    state.recurring = list;
+    renderRecurring();
+  }, (err) => console.error('Recurring read error:', err));
+}
+
+function stopRecurring() {
+  if (state.recUnsub) {
+    state.recUnsub();
+    state.recUnsub = null;
+  }
+  state.recurring = [];
+  resetRecForm();
+}
+
+function renderRecurring() {
+  $('#rec-list').innerHTML = state.recurring.length
+    ? state.recurring.map((r) => {
+      const c = catOf(r.category);
+      const [, m, d] = recNextDue(r).split('-').map(Number);
+      const next = r.active ? `下次 ${m}/${d}` : '已停用';
+      return `<li class="${state.recEditing === r.id ? 'editing' : ''}">
+        <button type="button" class="rec-main" data-edit-rec="${esc(r.id)}" aria-label="修改：${esc(r.name)}">
+          <span class="kw">${esc(r.name)}</span>
+          <span class="note">${recDayText(r.day)}・${c.emoji} ${esc(c.id)}・${esc(cardLabel(r.card))}</span>
+        </button>
+        <span class="rec-amt"><span class="num">${money(r.amount)}</span><small>${next}</small></span>
+        <button type="button" class="icon-btn" data-del-rec="${esc(r.id)}" aria-label="刪除固定支出：${esc(r.name)}">✕</button>
+      </li>`;
+    }).join('')
+    : '<li class="note">還沒有固定支出</li>';
+}
+
+function resetRecForm() {
+  state.recEditing = null;
+  $('#rec-form').reset();
+  $('#rec-day').value = 'end';
+  $('#rec-cat').value = '房貸';
+  $('#rec-card').value = 'cash';
+  $('#rec-submit').textContent = '新增';
+  $('#rec-cancel').hidden = true;
+}
+
+function editRecurring(id) {
+  const r = state.recurring.find((x) => x.id === id);
+  if (!r) return;
+  state.recEditing = id;
+  $('#rec-name').value = r.name;
+  $('#rec-amount').value = r.amount;
+  $('#rec-day').value = String(r.day);
+  $('#rec-cat').value = catOf(r.category).id;
+  $('#rec-card').value = CARDS.some((c) => c.id === r.card) ? r.card : 'cash';
+  $('#rec-submit').textContent = '儲存修改';
+  $('#rec-cancel').hidden = false;
+  renderRecurring();
+  $('#rec-name').focus();
+}
+
+function saveRecurring() {
+  const name = $('#rec-name').value.trim().slice(0, 40);
+  const amount = Math.round(Number($('#rec-amount').value));
+  const dayVal = $('#rec-day').value;
+  const day = dayVal === 'end' ? 'end' : Number(dayVal);
+  if (!name) { toast('請輸入名稱'); return; }
+  if (!(amount > 0 && amount <= 10000000)) { toast('金額不正確'); return; }
+  const data = { name, amount, day, category: $('#rec-cat').value, card: $('#rec-card').value, active: true };
+  const fail = (err) => toast('固定支出存檔失敗：' + (err.code || err.message));
+  if (state.recEditing) {
+    update(ref(db, `users/${state.user.uid}/recurring/${state.recEditing}`), data).catch(fail);
+    toast(`已修改：${name}（已經記好的不會變）`);
+  } else {
+    // 第一次自動記帳：這個月的日期還沒過（或就是今天）→ 從這個月開始；已經過了 → 從下個月開始，不補記過去
+    const today = taipeiNow().slice(0, 10);
+    const ym = ymOf(today);
+    data.startMonth = recDueDate(day, ym) >= today ? ym : shiftMonth(ym, 1);
+    data.createdAt = serverTimestamp();
+    set(push(recRef()), data).catch(fail);
+    toast(`已新增：${name}，第一次 ${recDueDate(day, data.startMonth).replace(/-/g, '/')}`);
+  }
+  resetRecForm();
+  renderRecurring();
+}
 
 // ===== 匯出 CSV =====
 function csvCell(v) {
@@ -842,6 +1004,7 @@ function setView(v) {
   for (const s of document.querySelectorAll('.view')) s.hidden = s.id !== 'view-' + v;
   for (const b of document.querySelectorAll('.tabbar button')) b.classList.toggle('on', b.dataset.view === v);
   $('#monthbar').hidden = v === 'settings';
+  $('#fab').hidden = v === 'settings'; // 設定頁不需要＋，也免得擋住表單的按鈕
   window.scrollTo(0, 0);
 }
 
@@ -931,7 +1094,7 @@ function openEdit(id) {
   const t = state.txns.find((x) => x.id === id);
   if (!t) return;
   editing = { ...t, newCat: catOf(t.category).id, newCard: t.card || 'cash' };
-  const manual = t.source === 'manual';
+  const manual = EDITABLE_SOURCES.includes(t.source);
   const s = srcOf(t.source);
   $('#edit-src').textContent = `${s.icon} ${s.label}${t.merged ? '（已與 Email 通知合併）' : ''}`;
   $('#edit-manual').hidden = !manual;
@@ -975,7 +1138,7 @@ $('#edit-save').addEventListener('click', () => {
     category: editing.newCat,
     note: $('#edit-note').value.trim().slice(0, 100),
   };
-  if (editing.source === 'manual') {
+  if (EDITABLE_SOURCES.includes(editing.source)) {
     const amount = Math.round(Number($('#edit-amount').value));
     if (!Number.isFinite(amount) || amount === 0) { toast('金額不正確'); return; }
     const date = ($('#edit-date').value || '').slice(0, 16);
@@ -1070,6 +1233,28 @@ $('#rule-list').addEventListener('click', async (e) => {
   if (!ok) return;
   remove(ref(db, `users/${state.user.uid}/rules/${id}`)).catch((err) => toast('刪除失敗：' + (err.code || err.message)));
   toast('已刪除規則');
+});
+$('#rec-day').innerHTML = ['end', ...Array.from({ length: 28 }, (_, i) => String(i + 1))]
+  .map((d) => `<option value="${d}">${d === 'end' ? '每月月底' : `每月 ${d} 號`}</option>`).join('');
+$('#rec-cat').innerHTML = CATEGORIES.map((c) => `<option value="${esc(c.id)}">${c.emoji} ${esc(c.id)}</option>`).join('');
+$('#rec-card').innerHTML = CARDS.map((c) => `<option value="${esc(c.id)}">${esc(c.label)}</option>`).join('');
+resetRecForm();
+$('#rec-form').addEventListener('submit', (e) => {
+  e.preventDefault();
+  saveRecurring();
+});
+$('#rec-cancel').addEventListener('click', () => { resetRecForm(); renderRecurring(); });
+$('#rec-list').addEventListener('click', async (e) => {
+  const editId = e.target.closest('[data-edit-rec]')?.dataset.editRec;
+  if (editId) { editRecurring(editId); return; }
+  const id = e.target.closest('[data-del-rec]')?.dataset.delRec;
+  const r = id && state.recurring.find((x) => x.id === id);
+  if (!r) return;
+  const ok = await confirmDialog('刪除這項固定支出？', `${r.name} ${money(r.amount)}（${recDayText(r.day)}）\n以後不會再自動記；已經記好的不會刪掉。`);
+  if (!ok) return;
+  remove(ref(db, `users/${state.user.uid}/recurring/${id}`)).catch((err) => toast('刪除失敗：' + (err.code || err.message)));
+  if (state.recEditing === id) resetRecForm();
+  toast('已刪除固定支出');
 });
 $('#export-csv').addEventListener('click', exportCsv);
 $('#ov-confirm').addEventListener('click', (e) => { if (e.target === e.currentTarget) $('#dlg-cancel').click(); });

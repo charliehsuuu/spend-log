@@ -6,6 +6,7 @@
  * - Apps Script 網頁應用程式無法設定 HTTP 狀態碼：成功失敗都回 200。
  *   成功的句子以「已記帳」開頭，失敗的以「記帳失敗：」開頭。
  * - log 只記事件和原因，不記 token、店名、金額。
+ * - body.action === 'statement'：信用卡帳單匯入（Statement.gs，SPEC 第 4.2 節），由 Claude 在 Mac 上送，一樣要 token。
  */
 function doPost(e) {
   let body;
@@ -21,6 +22,7 @@ function doPost(e) {
     console.warn(JSON.stringify({ event: 'applepay_forbidden' }));
     return textReply_('記帳失敗：驗證失敗');
   }
+  if (body.action === 'statement') return handleStatement_(body);
 
   const parsed = parseApplePayPayload(body, taipeiNow_());
   if (!parsed.ok) {
@@ -78,6 +80,46 @@ function saveApplePayTxn_(parsed) {
   const c = classifyTxn(txn.merchant, '', userRules);
   fbPut_(`users/${uid}/txns/${txnId}`, Object.assign({}, txn, { category: c.category, createdAt: { '.sv': 'timestamp' } }));
   return { result: 'created' };
+}
+
+/**
+ * 帳單匯入：每筆用穩定的 ID 寫入；記過的（/meta/statementRows 有記號）跳過，
+ * 所以同一份帳單重送不會重複，Charlie 在 App 刪掉的那筆也不會被補回來。
+ */
+function handleStatement_(body) {
+  const parsed = parseStatementPayload(body);
+  if (!parsed.ok) {
+    console.warn(JSON.stringify({ event: 'statement_invalid', reason: parsed.reason }));
+    return textReply_('記帳失敗：' + parsed.reason);
+  }
+  if (body.dryRun === true) return textReply_(`試跑成功（沒有寫入）：${parsed.rows.length} 筆`);
+
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(25 * 1000)) return textReply_('記帳失敗：系統忙碌，請稍後再試');
+  try {
+    const { uid } = getSettings_();
+    const userRules = loadUserRules_(uid);
+    const done = fbGet_(`users/${uid}/meta/statementRows`) || {};
+    const updates = {};
+    let added = 0;
+    parsed.rows.forEach((r) => {
+      if (done[r.id]) return;
+      const c = classifyTxn(r.merchant, '', userRules);
+      updates[`txns/${r.id}`] = Object.assign(statementTxn(parsed.bank, parsed.month, r, c.category), { createdAt: { '.sv': 'timestamp' } });
+      updates[`meta/statementRows/${r.id}`] = true;
+      added++;
+    });
+    updates[`meta/statements/${parsed.bank}_${parsed.month.replace('-', '')}`] = { importedAt: { '.sv': 'timestamp' }, rows: parsed.rows.length };
+    fbPatch_(`users/${uid}`, updates); // 一次寫入，不會只寫一半
+    const skipped = parsed.rows.length - added;
+    console.log(JSON.stringify({ event: 'statement_saved', bank: parsed.bank, added, skipped }));
+    return textReply_(`已記帳 ${added} 筆` + (skipped ? `（另 ${skipped} 筆之前已記過）` : ''));
+  } catch (err) {
+    console.error(JSON.stringify({ event: 'statement_error', reason: String((err && err.message) || err).slice(0, 300) }));
+    return textReply_('記帳失敗：寫入錯誤');
+  } finally {
+    lock.releaseLock();
+  }
 }
 
 /** 回一句純文字給捷徑（捷徑直接把它顯示成通知） */

@@ -9,6 +9,12 @@ function importFromGmail() {
     return null;
   }
   try {
+    // 順便檢查固定支出（Recurring.gs）；出錯只記 log，不影響讀信
+    try {
+      runRecurring_();
+    } catch (err) {
+      console.error(JSON.stringify({ event: 'recurring_error', reason: String((err && err.message) || err).slice(0, 300) }));
+    }
     return runImport_({ dryRun: false });
   } finally {
     lock.releaseLock();
