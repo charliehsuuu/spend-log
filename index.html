@@ -407,7 +407,7 @@ const firebaseConfig = {
   appId: '1:833479142427:web:1d2bb46bbb4e5093065cbe',
 };
 
-const APP_VERSION = '1.5.0';
+const APP_VERSION = '1.5.1';
 const TZ = 'Asia/Taipei';
 
 const CATEGORIES = [
@@ -1028,11 +1028,11 @@ function renderBudget() {
     parts.push(`<div class="bud-block remind">
       <div class="bud-head"><span>📬 玉山 ${rem.month} 月帳單該記了</span><small>保費在這份帳單裡</small></div>
       <a class="btn btn-solid remind-btn" href="https://mail.google.com/mail/u/0/#search/from%3Aestatement%40esunbank.com" target="_blank" rel="noopener">打開 Gmail 找玉山帳單</a>
-      <details class="remind-steps"><summary>在 iPhone 上怎麼做</summary><ol>
-        <li>點信裡的 PDF 附件 →「分享」→「儲存到檔案」→ iCloud 雲碟 →「信用卡消費明細」</li>
-        <li>打開「檔案」App，點那個 PDF，輸入密碼</li>
-        <li>「分享」→「列印」→ 上方再按「分享」→「儲存到檔案」，檔名改成「${esc(name)}」，存到「已解密」</li>
+      <details class="remind-steps"><summary>怎麼做</summary><ol>
+        <li>下載（iPhone 或 Mac 都可以）：點信裡的 PDF 附件 →「分享」→「儲存到檔案」→ iCloud 雲碟 →「信用卡消費明細」</li>
+        <li>解密碼（要在 Mac 上做，iPhone 拿不掉密碼）：用「預覽程式」打開那個 PDF，輸入密碼 →「檔案」→「列印」→ 左下角「PDF」→「儲存為 PDF」，檔名「${esc(name)}」，存到「已解密」</li>
         <li>跟 Claude 說「記玉山帳單」；記好之後這張卡片會自己消失</li>
+        <li>懶得自己下載也可以：早上 10 點 Claude 會在 Mac 上問你要不要幫你下載</li>
       </ol></details>
     </div>`);
   }
