@@ -401,7 +401,7 @@ const firebaseConfig = {
   appId: '1:833479142427:web:1d2bb46bbb4e5093065cbe',
 };
 
-const APP_VERSION = '1.4.0';
+const APP_VERSION = '1.4.1';
 const TZ = 'Asia/Taipei';
 
 const CATEGORIES = [
@@ -998,11 +998,17 @@ function renderBudget() {
       ${m.budgets.map(budgetItemHTML).join('')}
     </div>`);
   }
-  if (m.fixed.items.length) {
+  // 保費用玉山卡扣，玉山沒有每天的通知信，要等每月 10 號左右的帳單匯入才會出現 → 這個月還沒有保費時提醒一下
+  const insNote = state.ym === ymOf(taipeiNow()) && !m.fixed.items.some((x) => x.cat === '保險')
+    ? '<div class="note">保費要等玉山帳單（每月 10 號左右）匯入後才會出現</div>' : '';
+  if (m.fixed.items.length || insNote) {
     parts.push(`<div class="bud-block bud-fixed">
       <div class="bud-head"><span>🔁 固定支出</span><small>只顯示</small></div>
-      <div>${m.fixed.items.map((x) => `<span class="it">${catOf(x.cat).emoji} ${esc(x.cat)} <span class="num">${money(x.amount)}</span></span>`).join('・')}</div>
-      <div class="note">合計 <span class="num">${money(m.fixed.total)}</span>，占這個月花費 ${pctText(m.fixed.share)}</div>
+      ${m.fixed.items.length
+        ? `<div>${m.fixed.items.map((x) => `<span class="it">${catOf(x.cat).emoji} ${esc(x.cat)} <span class="num">${money(x.amount)}</span></span>`).join('・')}</div>
+      <div class="note">合計 <span class="num">${money(m.fixed.total)}</span>，占這個月花費 ${pctText(m.fixed.share)}</div>`
+        : '<div class="note">這個月還沒有記到固定支出</div>'}
+      ${insNote}
     </div>`);
   }
   if (m.special.items.length) {
