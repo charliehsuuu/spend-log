@@ -475,6 +475,13 @@ test('一個月：購物・日用合併算、退款扣回、特殊不算進預�
   assert.deepStrictEqual(off.budgets.map((b) => b.id), ['food']);
   assert.strictEqual(plain(B.summarizeMonth([tx('2026-12-02', 7500, '餐飲')], '2026-12', '2026-12-03', null)).worst, 'bad');
 });
+test('玉山帳單提醒：10 號以後、上個月還沒匯入才出現；跨年也算對', () => {
+  assert.strictEqual(B.statementReminder('2026-12-09', {}), null); // 還沒到 10 號
+  assert.deepStrictEqual(plain(B.statementReminder('2026-12-10', { esun_202610: { rows: 1 } })), { bank: 'esun', ym: '2026-11', month: 11, key: 'esun_202611' });
+  assert.strictEqual(B.statementReminder('2026-12-15', { esun_202611: { rows: 1 } }), null); // 記過了
+  assert.strictEqual(plain(B.statementReminder('2027-01-12', null)).ym, '2026-12');
+  assert.strictEqual(B.prevMonth('2027-01'), '2026-12');
+});
 
 console.log(`\n${passed} 通過，${failed} 失敗`);
 process.exit(failed ? 1 : 0);

@@ -112,6 +112,12 @@ input { font: inherit; color: inherit; font-size: 16px; }
 .sp-list li:last-child button { border-bottom: 0; }
 .sp-list .amt { font-weight: 700; white-space: nowrap; }
 .sp-list small { color: var(--muted); font-size: 12px; }
+.bud-block.remind { background: #f6ede2; border-color: var(--accent); }
+.remind-btn { display: flex; align-items: center; justify-content: center; width: 100%; margin-top: 8px; text-decoration: none; }
+.remind-steps { margin-top: 8px; font-size: 13px; color: var(--muted); }
+.remind-steps summary { cursor: pointer; color: var(--accent-dark); font-weight: 600; }
+.remind-steps ol { padding-left: 20px; margin-top: 4px; }
+.remind-steps li { margin: 3px 0; }
 
 /* 明細 */
 .filter-bar { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; }
@@ -401,7 +407,7 @@ const firebaseConfig = {
   appId: '1:833479142427:web:1d2bb46bbb4e5093065cbe',
 };
 
-const APP_VERSION = '1.4.2';
+const APP_VERSION = '1.5.0';
 const TZ = 'Asia/Taipei';
 
 const CATEGORIES = [
@@ -528,6 +534,8 @@ const state = {
   recEditing: null,
   budgets: null, // /users/{uid}/budgets（沒設定 → budget.js 的預設值）
   budUnsub: null,
+  stmts: null, // /users/{uid}/meta/statements（哪幾期帳單已經匯入；玉山帳單提醒用）
+  stmtUnsub: null,
 };
 let auth, db, chart;
 let chartEmpty = true;
@@ -583,6 +591,7 @@ function start() {
     stopRules();
     stopRecurring();
     stopBudgets();
+    stopStatements();
     state.loaded = false;
     state.txns = [];
     if (!user) {
@@ -625,6 +634,7 @@ function denyAccess() {
   stopRules();
   stopRecurring();
   stopBudgets();
+  stopStatements();
   signOut(auth);
 }
 
@@ -665,6 +675,7 @@ function listenMonth() {
       if (!state.rulesUnsub) listenRules();
       if (!state.recUnsub) listenRecurring();
       if (!state.budUnsub) listenBudgets();
+      if (!state.stmtUnsub) listenStatements();
     }
     render();
   }, (err) => {
@@ -899,6 +910,23 @@ function renderBudgetForm() {
     </div>`).join('');
 }
 
+// 哪幾期帳單已經匯入（Apps Script 帳單匯入時寫的 meta/statements）：玉山帳單提醒卡片用
+function listenStatements() {
+  stopStatements();
+  state.stmtUnsub = onValue(ref(db, `users/${state.user.uid}/meta/statements`), (snap) => {
+    state.stmts = snap.val() || {};
+    renderBudget();
+  }, (err) => console.error('Statements read error:', err));
+}
+
+function stopStatements() {
+  if (state.stmtUnsub) {
+    state.stmtUnsub();
+    state.stmtUnsub = null;
+  }
+  state.stmts = null;
+}
+
 function saveBudgets() {
   if (typeof SpendBudget === 'undefined') { toast('花費提醒還沒載入，請重新整理'); return; }
   const data = {};
@@ -988,9 +1016,26 @@ function renderHome() {
 // 圓餅圖下面的三塊：可以控制的花費（有預算）、固定支出（只顯示）、特殊支出（只標示）
 function renderBudget() {
   const box = $('#budget-box');
-  if (!state.txns.length || typeof SpendBudget === 'undefined') { box.innerHTML = ''; box.hidden = true; return; }
-  const m = SpendBudget.summarizeMonth(state.txns, state.ym, taipeiNow().slice(0, 10), state.budgets);
+  const today = taipeiNow().slice(0, 10);
+  // 玉山帳單提醒：只在看這個月時出現；匯入紀錄還沒讀到（stmts 是 null）就先不顯示，免得閃一下
+  const rem = typeof SpendBudget !== 'undefined' && state.stmts && state.ym === ymOf(today)
+    ? SpendBudget.statementReminder(today, state.stmts) : null;
+  if ((!state.txns.length && !rem) || typeof SpendBudget === 'undefined') { box.innerHTML = ''; box.hidden = true; return; }
+  const m = SpendBudget.summarizeMonth(state.txns, state.ym, today, state.budgets);
   const parts = [];
+  if (rem) {
+    const name = `玉山 ${rem.ym}`;
+    parts.push(`<div class="bud-block remind">
+      <div class="bud-head"><span>📬 玉山 ${rem.month} 月帳單該記了</span><small>保費在這份帳單裡</small></div>
+      <a class="btn btn-solid remind-btn" href="https://mail.google.com/mail/u/0/#search/from%3Aestatement%40esunbank.com" target="_blank" rel="noopener">打開 Gmail 找玉山帳單</a>
+      <details class="remind-steps"><summary>在 iPhone 上怎麼做</summary><ol>
+        <li>點信裡的 PDF 附件 →「分享」→「儲存到檔案」→ iCloud 雲碟 →「信用卡消費明細」</li>
+        <li>打開「檔案」App，點那個 PDF，輸入密碼</li>
+        <li>「分享」→「列印」→ 上方再按「分享」→「儲存到檔案」，檔名改成「${esc(name)}」，存到「已解密」</li>
+        <li>跟 Claude 說「記玉山帳單」；記好之後這張卡片會自己消失</li>
+      </ol></details>
+    </div>`);
+  }
   if (m.budgets.length) {
     const head = m.worst === 'bad' ? '🚨 可以控制的花費' : m.worst === 'warn' ? '⚠️ 可以控制的花費' : '🎯 可以控制的花費';
     parts.push(`<div class="bud-block${m.worst === 'ok' ? '' : ' ' + m.worst}">

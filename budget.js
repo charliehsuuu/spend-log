@@ -119,5 +119,28 @@
     };
   }
 
-  root.SpendBudget = { BUDGET_ITEMS, FIXED_CATS, SPECIAL_CAT, NEAR_RATIO, PACE_MIN_DAYS, MAX_BUDGET, daysInMonth, resolveBudgets, budgetStatus, statusText, summarizeMonth };
+  /** 'YYYY-MM' 的上一個月 */
+  function prevMonth(ym) {
+    const [y, m] = String(ym).split('-').map(Number);
+    const t = y * 12 + (m - 1) - 1;
+    return `${Math.floor(t / 12)}-${String((t % 12) + 1).padStart(2, '0')}`;
+  }
+
+  const STATEMENT_DAY = 10; // 玉山帳單每月 10 號左右寄到
+
+  /**
+   * 玉山帳單提醒：每月 10 號以後，上個月的玉山帳單還沒匯入 → 首頁顯示「該記了」卡片。
+   * @param {string} today      'YYYY-MM-DD'（台灣時間）
+   * @param {Object=} imported  Firebase /users/{uid}/meta/statements（key 例：esun_202611）
+   * @return {{bank: string, ym: string, month: number, key: string} | null}
+   */
+  function statementReminder(today, imported) {
+    if (!(Number(String(today).slice(8, 10)) >= STATEMENT_DAY)) return null;
+    const ym = prevMonth(String(today).slice(0, 7));
+    const key = 'esun_' + ym.replace('-', '');
+    const done = imported && typeof imported === 'object' && Object.prototype.hasOwnProperty.call(imported, key);
+    return done ? null : { bank: 'esun', ym, month: Number(ym.slice(5, 7)), key };
+  }
+
+  root.SpendBudget = { BUDGET_ITEMS, FIXED_CATS, SPECIAL_CAT, NEAR_RATIO, PACE_MIN_DAYS, MAX_BUDGET, STATEMENT_DAY, daysInMonth, resolveBudgets, budgetStatus, statusText, summarizeMonth, prevMonth, statementReminder };
 })(typeof window !== 'undefined' ? window : globalThis);
