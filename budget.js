@@ -1,0 +1,123 @@
+/**
+ * 花費提醒（SPEC 第 8 節、第 9 節第 4 階段）。純函式：App（index.html）和電腦上的測試（tests/run.js）共用。
+ *
+ * 首頁圓餅圖下面分三塊：
+ *   1. 可以控制的花費：有每月預算，花太快／快用完／超過會提醒（餐飲；購物・日用）
+ *   2. 固定支出：房貸、保險、利息、分期，只顯示合計和占比
+ *   3. 特殊支出：分類「特殊」（修車這種不常發生、沒辦法預測的大筆錢），只列出來，不算進預算
+ *
+ * 中信通知信隔天下午才到，所以「花太快」用到昨天為止的金額算速度（今天的還不完整）。
+ */
+(function (root) {
+  'use strict';
+
+  /** 有預算的項目；id 是 Firebase /users/{uid}/budgets/{id} 的 key */
+  const BUDGET_ITEMS = [
+    { id: 'food', label: '餐飲', emoji: '🍜', cats: ['餐飲'], amount: 7000, note: '' },
+    { id: 'shop', label: '購物・日用', emoji: '🛍️', cats: ['購物', '日用'], amount: 4000, note: '衣服、生活用品、網購' },
+  ];
+  const FIXED_CATS = ['房貸', '保險', '利息', '分期'];
+  const SPECIAL_CAT = '特殊';
+  const NEAR_RATIO = 0.8; // 用掉八成 →「快用完」
+  const PACE_MIN_DAYS = 5; // 月初資料太少，前 5 天不判斷「花太快」
+  const MAX_BUDGET = 1000000;
+
+  const amountOf = (t) => Math.round(Number(t && t.amount) || 0);
+  const sum = (list) => list.reduce((s, t) => s + amountOf(t), 0);
+  const fmt = (n) => Math.round(n).toLocaleString('en-US');
+
+  function daysInMonth(ym) {
+    const [y, m] = String(ym).split('-').map(Number);
+    return new Date(Date.UTC(y, m, 0)).getUTCDate();
+  }
+
+  /** Firebase 存的設定 + 預設值。存的金額不合理就用預設；on === false 才算關掉 */
+  function resolveBudgets(saved) {
+    const s = saved && typeof saved === 'object' ? saved : {};
+    return BUDGET_ITEMS.map((b) => {
+      const v = s[b.id] && typeof s[b.id] === 'object' ? s[b.id] : {};
+      const n = Math.round(Number(v.amount));
+      const amount = Number.isFinite(n) && n > 0 && n <= MAX_BUDGET ? n : b.amount;
+      return { ...b, cats: [...b.cats], amount, on: v.on !== false };
+    });
+  }
+
+  /**
+   * 一個預算項目的狀態。
+   * @param {number} spent             這個月到現在（含今天）的金額
+   * @param {number} spentBeforeToday  到昨天為止的金額（算速度用）
+   * @param {number} budget            每月預算
+   * @param {string} ym                看的是哪個月 'YYYY-MM'
+   * @param {string} today             今天 'YYYY-MM-DD'（台灣時間）
+   * @return {{level: 'ok'|'fast'|'near'|'over', past: boolean, spent: number, budget: number, pct: number,
+   *           left: number, over: number, projected: number, perDayLeft: number, daysLeft: number}}
+   */
+  function budgetStatus(spent, spentBeforeToday, budget, ym, today) {
+    const base = { spent, budget, pct: budget > 0 ? spent / budget : 0, left: budget - spent, over: Math.max(0, spent - budget), projected: spent, perDayLeft: 0, daysLeft: 0 };
+    const thisYm = String(today).slice(0, 7);
+    if (ym < thisYm) return { ...base, level: spent > budget ? 'over' : 'ok', past: true }; // 過去的月份：結算
+    if (ym > thisYm) return { ...base, level: 'ok', past: false };
+
+    const dim = daysInMonth(ym);
+    const day = Number(String(today).slice(8, 10));
+    const elapsed = day - 1; // 到昨天為止過了幾天
+    const daysLeft = dim - day + 1; // 含今天還剩幾天
+    const projected = elapsed > 0 ? Math.round((spentBeforeToday / elapsed) * dim) : spent;
+    const perDayLeft = base.left > 0 ? Math.floor(base.left / daysLeft) : 0;
+    let level = 'ok';
+    if (spent > budget) level = 'over';
+    else if (spent * 100 >= budget * Math.round(NEAR_RATIO * 100)) level = 'near'; // 整數比較，避免小數誤差
+    else if (elapsed >= PACE_MIN_DAYS && projected > budget) level = 'fast';
+    return { ...base, level, past: false, projected, perDayLeft, daysLeft };
+  }
+
+  /** 狀態的一句話（首頁顯示） */
+  function statusText(st) {
+    if (st.past) return st.level === 'over' ? `這個月超過預算 ${fmt(st.over)} 元` : `在預算內，剩下 ${fmt(st.left)} 元`;
+    switch (st.level) {
+      case 'over':
+        return `已經超過預算 ${fmt(st.over)} 元`;
+      case 'near':
+        return `已經用掉 ${Math.floor((st.spent * 100) / st.budget)}%，還剩 ${fmt(st.left)} 元；接下來每天 ${fmt(st.perDayLeft)} 元以內`;
+      case 'fast':
+        return `花太快：照這個速度月底約 ${fmt(st.projected)} 元，會超過 ${fmt(st.projected - st.budget)} 元。接下來每天 ${fmt(st.perDayLeft)} 元以內就不會超過`;
+      default:
+        return st.daysLeft ? `正常，還剩 ${fmt(st.left)} 元（每天約 ${fmt(st.perDayLeft)} 元）` : '正常';
+    }
+  }
+
+  /**
+   * 一個月的花費提醒資料。
+   * @param {{date: string, amount: number, category: string}[]} txns  這個月的交易（多給的會被濾掉）
+   * @param {string} ym     'YYYY-MM'
+   * @param {string} today  'YYYY-MM-DD'（台灣時間）
+   * @param {Object=} saved Firebase /users/{uid}/budgets
+   */
+  function summarizeMonth(txns, ym, today, saved) {
+    const list = (txns || []).filter((t) => t && String(t.date).slice(0, 7) === ym);
+    const total = sum(list);
+    const budgets = resolveBudgets(saved).filter((b) => b.on).map((b) => {
+      const mine = list.filter((t) => b.cats.includes(t.category));
+      const before = mine.filter((t) => String(t.date).slice(0, 10) < today);
+      return { ...b, ...budgetStatus(sum(mine), sum(before), b.amount, ym, today) };
+    });
+    const fixedItems = FIXED_CATS
+      .map((cat) => ({ cat, amount: sum(list.filter((t) => t.category === cat)) }))
+      .filter((x) => x.amount !== 0);
+    const fixedTotal = fixedItems.reduce((s, x) => s + x.amount, 0);
+    const special = list.filter((t) => t.category === SPECIAL_CAT).sort((a, b) => String(a.date).localeCompare(String(b.date)));
+    const levels = budgets.map((b) => b.level);
+    const worst = levels.includes('over') ? 'bad' : levels.includes('near') || levels.includes('fast') ? 'warn' : 'ok';
+    return {
+      ym,
+      count: list.length,
+      total,
+      budgets,
+      worst,
+      fixed: { items: fixedItems, total: fixedTotal, share: total > 0 ? fixedTotal / total : 0 },
+      special: { items: special, total: sum(special) },
+    };
+  }
+
+  root.SpendBudget = { BUDGET_ITEMS, FIXED_CATS, SPECIAL_CAT, NEAR_RATIO, PACE_MIN_DAYS, MAX_BUDGET, daysInMonth, resolveBudgets, budgetStatus, statusText, summarizeMonth };
+})(typeof window !== 'undefined' ? window : globalThis);

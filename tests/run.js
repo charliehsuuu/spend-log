@@ -10,6 +10,8 @@ const ctx = vm.createContext({ console });
 for (const f of ['Parser.gs', 'SenderCheck.gs', 'Classify.gs', 'ApplePay.gs', 'Merge.gs', 'Recurring.gs', 'Statement.gs']) {
   vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'apps-script', f), 'utf8'), ctx, { filename: f });
 }
+// App 的花費提醒計算（第 4 階段）
+vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'budget.js'), 'utf8'), ctx, { filename: 'budget.js' });
 const { parseCtbcHtml, verifyCtbcSender, classifyTxn, toFirebaseKey } = ctx;
 const { parseApplePayPayload, cardFromName, safeEqual, findMergeCandidate, shiftMinutes, mergePatchForApplePay, mergePatchForEmail } = ctx;
 const { recurringDueDate, recurringDue, recurringBackfill, lastDayOfMonth, parseStatementPayload, statementTxn, matchStatementRows } = ctx;
@@ -157,7 +159,7 @@ test('商店類型對照：餐飲美食 → 餐飲', () => {
   assert.deepStrictEqual(C('連支＊餐廳', '餐飲美食'), { category: '餐飲', by: 'storeType', keyword: '', unknownStoreType: false });
 });
 test('沒見過的商店類型 → 其他，並標記', () => {
-  const r = C('連支＊商店', '百貨賣場/精品服飾');
+  const r = C('連支＊商店', '生活繳費/外送/電商'); // 範圍太雜、刻意不對照的類型
   assert.strictEqual(r.category, '其他');
   assert.strictEqual(r.unknownStoreType, true);
 });
@@ -397,6 +399,80 @@ test('跟 App 裡已記的比對：同卡、同金額、差 1 天內才算同一
 });
 test('新分類：保費歸「保險」', () => {
   assert.strictEqual(classifyTxn('國泰人壽保險費', '', [], { '保險': ['人壽', '保險'] }).category, '保險');
+});
+
+// ---------- 第 4 階段：分類 ----------
+console.log('Phase 4 classify');
+test('分類「特殊」可以用在自訂規則', () => {
+  assert.strictEqual(classifyTxn('某某修車廠', '', [{ keyword: '修車', category: '特殊' }], {}).category, '特殊');
+});
+test('商店類型：百貨服飾 → 購物、量販超市 → 日用、醫療/繳費 → 醫療', () => {
+  assert.strictEqual(classifyTxn('某某百貨', '百貨賣場/精品服飾', [], {}).category, '購物');
+  assert.strictEqual(classifyTxn('某某量販', '量販超市/食品', [], {}).category, '日用');
+  assert.strictEqual(classifyTxn('暫無商店資訊', '醫療/繳費', [], {}).category, '醫療');
+});
+test('店名同時含兩個關鍵字時取比較長的（網路家庭分期 → 分期、小北百貨 → 日用）', () => {
+  const kw = { '購物': ['網路家庭', '百貨'], '日用': ['小北百貨'], '分期': ['分期', '網路家庭分期'] };
+  assert.strictEqual(classifyTxn('網路家庭分期03-12', '', [], kw).category, '分期');
+  assert.strictEqual(classifyTxn('網路家庭國際資訊', '', [], kw).category, '購物');
+  assert.strictEqual(classifyTxn('小北百貨－中山店', '', [], kw).category, '日用');
+});
+
+// ---------- 第 4 階段：花費提醒（budget.js）----------
+console.log('Budget');
+const B = ctx.SpendBudget;
+const tx = (date, amount, category) => ({ date: date + 'T12:00', amount, category });
+
+test('預算：沒設定用預設；金額不合理用預設；on:false 才算關掉', () => {
+  assert.deepStrictEqual(plain(B.resolveBudgets(null)).map((b) => [b.id, b.amount, b.on]), [['food', 7000, true], ['shop', 4000, true]]);
+  const s = plain(B.resolveBudgets({ food: { amount: 6500, on: true }, shop: { amount: -3, on: false } }));
+  assert.deepStrictEqual(s.map((b) => [b.id, b.amount, b.on]), [['food', 6500, true], ['shop', 4000, false]]);
+  assert.strictEqual(plain(B.resolveBudgets({ food: { amount: 'abc' } }))[0].amount, 7000);
+});
+test('這個月：正常、花太快、快用完、超過（12/15，到昨天過了 14 天）', () => {
+  const ok = B.budgetStatus(3000, 2900, 7000, '2026-12', '2026-12-15');
+  assert.strictEqual(ok.level, 'ok'); // 2,900 ÷ 14 × 31 ≈ 6,421
+  assert.strictEqual(ok.perDayLeft, 235); // 4,000 ÷ 17 天（含今天）
+  const fast = B.budgetStatus(4600, 4600, 7000, '2026-12', '2026-12-15');
+  assert.deepStrictEqual([fast.level, fast.projected], ['fast', 10186]);
+  assert.strictEqual(B.budgetStatus(5600, 5600, 7000, '2026-12', '2026-12-15').level, 'near'); // 剛好八成
+  assert.strictEqual(B.budgetStatus(5599, 3000, 7000, '2026-12', '2026-12-15').level, 'ok');
+  const over = B.budgetStatus(7200, 7000, 7000, '2026-12', '2026-12-15');
+  assert.deepStrictEqual([over.level, over.over], ['over', 200]);
+});
+test('月初前 5 天不判斷花太快；過去的月份只結算', () => {
+  assert.strictEqual(B.budgetStatus(1500, 1500, 7000, '2026-12', '2026-12-03').level, 'ok');
+  assert.strictEqual(B.budgetStatus(1500, 1500, 7000, '2026-12', '2026-12-06').level, 'fast'); // 1,500 ÷ 5 × 31 = 9,300
+  const past = B.budgetStatus(9000, 9000, 7000, '2026-09', '2026-12-02');
+  assert.deepStrictEqual([past.level, past.past, past.over], ['over', true, 2000]);
+  assert.strictEqual(B.budgetStatus(6000, 6000, 7000, '2026-11', '2026-12-02').level, 'ok');
+});
+test('提醒文字', () => {
+  const s = (spent, before, ym, today) => B.statusText(B.budgetStatus(spent, before, 7000, ym, today));
+  assert.strictEqual(s(7200, 7000, '2026-12', '2026-12-15'), '已經超過預算 200 元');
+  assert.strictEqual(s(5600, 5600, '2026-12', '2026-12-15'), '已經用掉 80%，還剩 1,400 元；接下來每天 82 元以內');
+  assert.strictEqual(s(4600, 4600, '2026-12', '2026-12-15'), '花太快：照這個速度月底約 10,186 元，會超過 3,186 元。接下來每天 141 元以內就不會超過');
+  assert.strictEqual(s(3000, 2900, '2026-12', '2026-12-15'), '正常，還剩 4,000 元（每天約 235 元）');
+  assert.strictEqual(s(9000, 9000, '2026-09', '2026-12-02'), '這個月超過預算 2,000 元');
+  assert.strictEqual(s(6000, 6000, '2026-11', '2026-12-02'), '在預算內，剩下 1,000 元');
+});
+test('一個月：購物・日用合併算、退款扣回、特殊不算進預算、固定支出合計', () => {
+  const txns = [
+    tx('2026-12-01', 10000, '房貸'), tx('2026-12-01', 3000, '保險'), tx('2026-12-01', 500, '利息'),
+    tx('2026-12-02', 135, '餐飲'), tx('2026-12-02', -55, '餐飲'),
+    tx('2026-12-02', 600, '購物'), tx('2026-12-03', 400, '日用'),
+    tx('2026-12-02', 6000, '特殊'), tx('2026-12-01', 50000, '特殊'),
+    tx('2026-11-30', 999, '餐飲'), // 別的月份不算
+  ];
+  const m = plain(B.summarizeMonth(txns, '2026-12', '2026-12-03', null));
+  assert.deepStrictEqual(m.budgets.map((b) => [b.id, b.spent]), [['food', 80], ['shop', 1000]]);
+  assert.deepStrictEqual(m.fixed.items, [{ cat: '房貸', amount: 10000 }, { cat: '保險', amount: 3000 }, { cat: '利息', amount: 500 }]);
+  assert.deepStrictEqual([m.fixed.total, m.total, m.count], [13500, 70580, 9]);
+  assert.deepStrictEqual(m.special.items.map((t) => t.amount), [50000, 6000]); // 依日期排
+  assert.strictEqual(m.worst, 'ok');
+  const off = plain(B.summarizeMonth(txns, '2026-12', '2026-12-03', { shop: { amount: 4000, on: false } }));
+  assert.deepStrictEqual(off.budgets.map((b) => b.id), ['food']);
+  assert.strictEqual(plain(B.summarizeMonth([tx('2026-12-02', 7500, '餐飲')], '2026-12', '2026-12-03', null)).worst, 'bad');
 });
 
 console.log(`\n${passed} 通過，${failed} 失敗`);
