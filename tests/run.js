@@ -462,12 +462,13 @@ test('一個月：購物・日用合併算、退款扣回、特殊不算進預�
     tx('2026-12-02', 135, '餐飲'), tx('2026-12-02', -55, '餐飲'),
     tx('2026-12-02', 600, '購物'), tx('2026-12-03', 400, '日用'),
     tx('2026-12-02', 6000, '特殊'), tx('2026-12-01', 50000, '特殊'),
+    tx('2026-12-02', 1000, '分期'), tx('2026-12-02', 330, '數位／訂閱'), // 分期、App 訂閱不算固定支出
     tx('2026-11-30', 999, '餐飲'), // 別的月份不算
   ];
   const m = plain(B.summarizeMonth(txns, '2026-12', '2026-12-03', null));
   assert.deepStrictEqual(m.budgets.map((b) => [b.id, b.spent]), [['food', 80], ['shop', 1000]]);
   assert.deepStrictEqual(m.fixed.items, [{ cat: '房貸', amount: 10000 }, { cat: '保險', amount: 3000 }, { cat: '利息', amount: 500 }]);
-  assert.deepStrictEqual([m.fixed.total, m.total, m.count], [13500, 70580, 9]);
+  assert.deepStrictEqual([m.fixed.total, m.total, m.count], [13500, 71910, 11]);
   assert.deepStrictEqual(m.special.items.map((t) => t.amount), [50000, 6000]); // 依日期排
   assert.strictEqual(m.worst, 'ok');
   const off = plain(B.summarizeMonth(txns, '2026-12', '2026-12-03', { shop: { amount: 4000, on: false } }));
