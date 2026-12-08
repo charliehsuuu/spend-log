@@ -406,6 +406,12 @@ console.log('Phase 4 classify');
 test('分類「特殊」可以用在自訂規則', () => {
   assert.strictEqual(classifyTxn('某某修車廠', '', [{ keyword: '修車', category: '特殊' }], {}).category, '特殊');
 });
+test('新分類「孝親費」：固定支出和自訂規則都認得，不會變成「其他」', () => {
+  const r = plain(ctx.normalizeRecurring('parents', { name: '孝親費', amount: 10000, day: 5, category: '孝親費', card: 'cash', startMonth: '2026-12', active: true }));
+  assert.strictEqual(r.category, '孝親費');
+  assert.strictEqual(classifyTxn('轉帳給媽媽', '', [{ keyword: '媽媽', category: '孝親費' }], {}).category, '孝親費');
+  assert.ok(!ctx.SpendBudget.FIXED_CATS.includes('孝親費')); // Charlie 決定不算固定支出
+});
 test('商店類型：百貨服飾 → 購物、量販超市 → 日用、醫療/繳費 → 醫療', () => {
   assert.strictEqual(classifyTxn('某某百貨', '百貨賣場/精品服飾', [], {}).category, '購物');
   assert.strictEqual(classifyTxn('某某量販', '量販超市/食品', [], {}).category, '日用');
