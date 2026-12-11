@@ -14,6 +14,7 @@
 <link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png">
 <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js" defer></script>
 <script src="budget.js" defer></script>
+<script src="meals.js" defer></script>
 <style>
 :root {
   --bg: #f5efe6;
@@ -214,6 +215,16 @@ input { font: inherit; color: inherit; font-size: 16px; }
 .dialog-actions { display: flex; gap: 10px; }
 .dialog-actions .btn { flex: 1; }
 
+/* 三餐提醒（1.7.0） */
+.meal-dialog { width: min(90vw, 360px); }
+.meal-emoji { font-size: 40px; line-height: 1; margin-bottom: 6px; }
+.meal-dialog #meal-sub { margin: 4px 0 14px; }
+.meal-choices { display: flex; flex-direction: column; gap: 8px; }
+.meal-choices .btn { width: 100%; }
+.meal-other .input { margin-bottom: 10px; }
+.link-btn { margin-top: 12px; padding: 8px 12px; font-size: 15px; color: var(--muted); text-decoration: underline; }
+.meal-prefs { display: flex; gap: 18px; flex-wrap: wrap; margin-top: 4px; }
+
 .toast { position: fixed; left: 50%; bottom: calc(var(--tabbar-h) + env(safe-area-inset-bottom) + 92px); transform: translate(-50%, 16px); background: rgba(92, 61, 46, .94); color: #fff; padding: 10px 18px; border-radius: 999px; font-size: 15px; opacity: 0; transition: opacity .2s, transform .2s; pointer-events: none; z-index: 40; max-width: 90vw; text-align: center; }
 .toast.show { opacity: 1; transform: translate(-50%, 0); }
 </style>
@@ -322,6 +333,11 @@ input { font: inherit; color: inherit; font-size: 16px; }
       </form>
     </div>
     <div class="card">
+      <h3 class="card-title">三餐提醒</h3>
+      <p class="note">前一天哪一餐沒有任何「餐飲」，打開 App 時會問你怎麼了。中信通知信隔天下午才到，所以要到隔天下午 4 點以後（或通知信已經到了）才會問。不想被問的餐，把勾勾拿掉。</p>
+      <div id="meal-prefs" class="meal-prefs"></div>
+    </div>
+    <div class="card">
       <h3 class="card-title">匯出</h3>
       <button id="export-csv" class="btn" style="width:100%;margin-top:6px">匯出本月 CSV</button>
       <p class="note" style="margin-top:8px">Excel、Numbers 都能直接打開。要匯出別的月份，先在首頁切換月份。</p>
@@ -401,6 +417,24 @@ input { font: inherit; color: inherit; font-size: 16px; }
   </div>
 </div>
 
+<!-- 三餐提醒（1.7.0） -->
+<div id="ov-meal" class="overlay center" hidden>
+  <div class="dialog meal-dialog" role="alertdialog" aria-labelledby="meal-title" aria-describedby="meal-sub">
+    <div class="meal-emoji" aria-hidden="true">🍽️</div>
+    <h3 id="meal-title"></h3>
+    <p id="meal-sub" class="note"></p>
+    <div id="meal-choices" class="meal-choices"></div>
+    <div id="meal-other" class="meal-other" hidden>
+      <input id="meal-note" class="input" maxlength="50" placeholder="例：在家吃、別人請客" autocomplete="off" aria-label="說明">
+      <div class="dialog-actions">
+        <button id="meal-other-back" class="btn">返回</button>
+        <button id="meal-other-ok" class="btn btn-solid">送出</button>
+      </div>
+    </div>
+    <button id="meal-later" class="link-btn">之後再說</button>
+  </div>
+</div>
+
 <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
 <noscript><p class="empty">請開啟 JavaScript 才能使用。</p></noscript>
@@ -408,7 +442,7 @@ input { font: inherit; color: inherit; font-size: 16px; }
 <script type="module">
 import { initializeApp } from 'https://www.gstatic.com/firebasejs/10.12.0/firebase-app.js';
 import { getAuth, GoogleAuthProvider, signInWithPopup, signInWithRedirect, getRedirectResult, signOut, onAuthStateChanged } from 'https://www.gstatic.com/firebasejs/10.12.0/firebase-auth.js';
-import { getDatabase, ref, query, orderByChild, startAt, endAt, onValue, push, set, update, remove, serverTimestamp } from 'https://www.gstatic.com/firebasejs/10.12.0/firebase-database.js';
+import { getDatabase, ref, query, orderByChild, orderByKey, startAt, endAt, onValue, get, push, set, update, remove, serverTimestamp } from 'https://www.gstatic.com/firebasejs/10.12.0/firebase-database.js';
 
 // ===== Firebase 設定 =====
 // 這段是公開識別碼，不是密碼；真正擋住別人的是 Firebase Security Rules。
@@ -420,7 +454,7 @@ const firebaseConfig = {
   appId: '1:833479142427:web:1d2bb46bbb4e5093065cbe',
 };
 
-const APP_VERSION = '1.6.0';
+const APP_VERSION = '1.7.0';
 const TZ = 'Asia/Taipei';
 
 const CATEGORIES = [
@@ -550,6 +584,8 @@ const state = {
   budUnsub: null,
   stmts: null, // /users/{uid}/meta/statements（哪幾期帳單已經匯入；玉山帳單提醒用）
   stmtUnsub: null,
+  mealPrefs: null, // /users/{uid}/mealPrefs（三餐提醒哪幾餐要問；沒設定 → 全開）
+  mealPrefsUnsub: null,
 };
 let auth, db, chart;
 let chartEmpty = true;
@@ -606,6 +642,8 @@ function start() {
     stopRecurring();
     stopBudgets();
     stopStatements();
+    stopMealPrefs();
+    closeOverlay('#ov-meal');
     state.loaded = false;
     state.txns = [];
     if (!user) {
@@ -649,6 +687,7 @@ function denyAccess() {
   stopRecurring();
   stopBudgets();
   stopStatements();
+  stopMealPrefs();
   signOut(auth);
 }
 
@@ -690,6 +729,8 @@ function listenMonth() {
       if (!state.recUnsub) listenRecurring();
       if (!state.budUnsub) listenBudgets();
       if (!state.stmtUnsub) listenStatements();
+      if (!state.mealPrefsUnsub) listenMealPrefs();
+      setTimeout(checkMeals, 600); // 畫面先出來再問
     }
     render();
   }, (err) => {
@@ -953,6 +994,135 @@ function saveBudgets() {
   document.activeElement?.blur();
   toast('已儲存花費提醒');
 }
+
+// ===== 三餐提醒（1.7.0；判斷在 meals.js）=====
+const mealPrefsRef = () => ref(db, `users/${state.user.uid}/mealPrefs`);
+const MEAL_SNOOZE_KEY = 'spendlog.mealSnooze'; // 按「之後再說」的日期：當天不再問
+const meal = { queue: [], i: 0, checking: false };
+
+function listenMealPrefs() {
+  stopMealPrefs();
+  state.mealPrefsUnsub = onValue(mealPrefsRef(), (snap) => {
+    state.mealPrefs = snap.val();
+    renderMealPrefs();
+  }, (err) => console.error('Meal prefs read error:', err));
+}
+
+function stopMealPrefs() {
+  if (state.mealPrefsUnsub) {
+    state.mealPrefsUnsub();
+    state.mealPrefsUnsub = null;
+  }
+  state.mealPrefs = null;
+}
+
+function renderMealPrefs() {
+  if (typeof SpendMeals === 'undefined') return;
+  const on = SpendMeals.resolvePrefs(state.mealPrefs);
+  $('#meal-prefs').innerHTML = SpendMeals.SLOTS.map((s) => `<label class="check"><input type="checkbox" data-meal-pref="${s.id}"${on[s.id] ? ' checked' : ''}><span>${s.label}</span></label>`).join('');
+}
+
+/** 打開 App（或從背景回來）時：前幾天有沒有沒記到的餐 → 一餐一餐問 */
+async function checkMeals() {
+  if (typeof SpendMeals === 'undefined' || !state.user || !state.loaded || meal.checking) return;
+  if ([...document.querySelectorAll('.overlay')].some((o) => !o.hidden)) return; // 正在記帳或編輯，不打斷
+  const now = taipeiNow();
+  const today = now.slice(0, 10);
+  if (localStorage.getItem(MEAL_SNOOZE_KEY) === today) return;
+  const first = SpendMeals.firstDay(now);
+  if (first >= today) return;
+  meal.checking = true;
+  try {
+    const uid = state.user.uid;
+    const [txSnap, ansSnap, prefSnap] = await Promise.all([
+      get(query(txnsRef(), orderByChild('date'), startAt(first), endAt(now))),
+      get(query(ref(db, `users/${uid}/meals`), orderByKey(), startAt(first))),
+      get(mealPrefsRef()),
+    ]);
+    if (!state.user || state.user.uid !== uid) return;
+    const txns = [];
+    txSnap.forEach((c) => { txns.push(normalize(c.key, c.val())); });
+    const list = SpendMeals.missingMeals(now, txns, ansSnap.val(), prefSnap.val());
+    if (!list.length || [...document.querySelectorAll('.overlay')].some((o) => !o.hidden)) return;
+    meal.queue = list;
+    meal.i = 0;
+    showMeal();
+  } catch (err) {
+    console.error('Meal check error:', err); // 檢查失敗就這次不問，不影響記帳
+  } finally {
+    meal.checking = false;
+  }
+}
+
+function mealDayText(day) {
+  const today = taipeiNow().slice(0, 10);
+  const rel = day === SpendMeals.shiftDay(today, -1) ? '昨天' : day === SpendMeals.shiftDay(today, -2) ? '前天' : '';
+  return rel ? `${rel} ${dayLabel(day)}` : dayLabel(day);
+}
+
+function showMeal() {
+  const item = meal.queue[meal.i];
+  if (!item) { closeOverlay('#ov-meal'); return; }
+  const left = meal.queue.length - meal.i - 1;
+  $('#meal-title').textContent = `${mealDayText(item.day)}${item.label}沒有記錄`;
+  $('#meal-sub').textContent = '怎麼了？' + (left ? `（後面還有 ${left} 餐）` : '');
+  $('#meal-choices').innerHTML = SpendMeals.REASONS.map((r) => `<button class="btn${r.id === 'cash' ? ' btn-solid' : ''}" data-reason="${r.id}">${esc(r.label)}</button>`).join('');
+  $('#meal-choices').hidden = false;
+  $('#meal-other').hidden = true;
+  $('#meal-later').hidden = false;
+  $('#meal-note').value = '';
+  openOverlay('#ov-meal');
+}
+
+/** 存回答，接著問下一餐；quiet：不跳「都記下來了」（現金那條路已經跳過「已記」） */
+function answerMeal(item, ans, quiet) {
+  const data = SpendMeals.answerOf(ans.reason, ans.note);
+  if (!data) { toast('請打幾個字說明'); return; }
+  set(ref(db, `users/${state.user.uid}/meals/${item.day}/${item.slot}`), { ...data, at: serverTimestamp() })
+    .catch((err) => toast('存檔失敗：' + (err.code || err.message)));
+  meal.i = meal.queue.indexOf(item) + 1;
+  if (meal.i > 0 && meal.i < meal.queue.length) { showMeal(); return; }
+  meal.queue = [];
+  closeOverlay('#ov-meal');
+  if (!quiet) toast('謝謝，都記下來了');
+}
+
+$('#meal-choices').addEventListener('click', (e) => {
+  const reason = e.target.closest('[data-reason]')?.dataset.reason;
+  const item = meal.queue[meal.i];
+  if (!reason || !item) return;
+  if (reason === 'cash') { closeOverlay('#ov-meal'); openAdd(item); return; }
+  if (reason === 'other') {
+    $('#meal-choices').hidden = true;
+    $('#meal-later').hidden = true;
+    $('#meal-other').hidden = false;
+    $('#meal-note').focus();
+    return;
+  }
+  answerMeal(item, { reason });
+});
+$('#meal-other-back').addEventListener('click', () => showMeal());
+$('#meal-other-ok').addEventListener('click', () => {
+  const item = meal.queue[meal.i];
+  if (item) answerMeal(item, { reason: 'other', note: $('#meal-note').value });
+});
+$('#meal-note').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); $('#meal-other-ok').click(); } });
+$('#meal-later').addEventListener('click', () => {
+  localStorage.setItem(MEAL_SNOOZE_KEY, taipeiNow().slice(0, 10));
+  meal.queue = [];
+  closeOverlay('#ov-meal');
+  toast('好，明天打開 App 再問');
+});
+$('#meal-prefs').addEventListener('change', (e) => {
+  const id = e.target.closest('[data-meal-pref]')?.dataset.mealPref;
+  if (!id || !state.user) return;
+  set(ref(db, `users/${state.user.uid}/mealPrefs/${id}`), e.target.checked)
+    .catch((err) => toast('存檔失敗：' + (err.code || err.message)));
+  const s = SpendMeals.SLOTS.find((x) => x.id === id);
+  toast(e.target.checked ? `會問${s.label}` : `不再問${s.label}`);
+});
+// iPhone 從背景切回 App 不會重新載入：切回來時也檢查一次
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') checkMeals(); });
 
 // ===== 匯出 CSV =====
 function csvCell(v) {
@@ -1283,14 +1453,17 @@ function cardSegHTML(selected) {
 }
 
 // ===== 快速記帳 =====
-const add = { amount: '', cat: null, card: 'cash' };
+const add = { amount: '', cat: null, card: 'cash', meal: null };
 
-function openAdd() {
+/** @param {{day, slot, time}=} mealItem  從三餐提醒「用現金付了，忘了記」打開：帶入餐飲、現金、那一餐的時間 */
+function openAdd(mealItem) {
+  const m = mealItem && mealItem.day ? mealItem : null;
   add.amount = '';
-  add.cat = null;
+  add.cat = m ? '餐飲' : null;
   add.card = 'cash';
+  add.meal = m;
   $('#add-note').value = '';
-  $('#add-date').value = taipeiNow();
+  $('#add-date').value = m ? `${m.day}T${m.time}` : taipeiNow();
   renderAdd();
   openOverlay('#ov-add');
 }
@@ -1342,9 +1515,12 @@ $('#add-save').addEventListener('click', () => {
     createdAt: serverTimestamp(),
   };
   set(push(txnsRef()), txn).catch((err) => toast('存檔失敗：' + (err.code || err.message)));
+  const fromMeal = add.meal;
+  add.meal = null;
   closeOverlay('#ov-add');
   const other = ymOf(date) !== state.ym ? `（${date.slice(5, 10).replace('-', '/')}）` : '';
   toast(`已記：${add.cat} ${money(n)}${other}`);
+  if (fromMeal) answerMeal(fromMeal, { reason: 'cash' }, true); // 這一餐算回答了，接著問下一餐
 });
 
 // ===== 編輯 =====
@@ -1458,7 +1634,7 @@ pager.addEventListener('click', (e) => {
   render();
   listenMonth();
 });
-$('#fab').onclick = openAdd;
+$('#fab').onclick = () => openAdd();
 $('#logout-btn').onclick = () => signOut(auth);
 $('#filter-chip').onclick = () => { state.filterCat = null; renderList(); };
 
@@ -1481,13 +1657,17 @@ $('#bud-form').addEventListener('submit', (e) => {
   saveBudgets();
 });
 renderBudgetForm();
+renderMealPrefs();
 $('#txn-list').addEventListener('click', (e) => {
   const id = e.target.closest('[data-id]')?.dataset.id;
   if (id) openEdit(id);
 });
 document.addEventListener('click', (e) => {
   const closer = e.target.closest('[data-close]');
-  if (closer) closeOverlay(closer.closest('.overlay'));
+  if (!closer) return;
+  const ov = closer.closest('.overlay');
+  closeOverlay(ov);
+  if (ov.id === 'ov-add' && add.meal) { add.meal = null; showMeal(); } // 沒存檔：回到三餐提醒那一題
 });
 $('#ov-edit').addEventListener('click', (e) => { if (e.target === e.currentTarget) closeOverlay('#ov-edit'); });
 

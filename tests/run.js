@@ -525,5 +525,74 @@ test('玉山帳單提醒：10 號以後、上個月還沒匯入才出現；跨�
   assert.strictEqual(B.prevMonth('2027-01'), '2026-12');
 });
 
+// ---------- 1.7.0：三餐提醒（meals.js）----------
+console.log('\n三餐提醒（meals.js）');
+vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'meals.js'), 'utf8'), ctx, { filename: 'meals.js' });
+const M = ctx.SpendMeals;
+const meal = (date, extra) => Object.assign({ date, category: '餐飲', source: 'manual', merged: false }, extra || {});
+const asked = (list) => plain(list).map((x) => `${x.day.slice(5)} ${x.label}`);
+// 只看 12/14：前面 12/11～12/13 沒有資料，本來就會問，這幾個測試不看它們
+const on14 = (list) => asked(list).filter((x) => x.startsWith('12-14'));
+test('時段：5 點前算前一天晚餐（宵夜）；11、16 點是分界', () => {
+  const s = (d) => { const r = plain(M.mealSlotOf(d)); return `${r.day} ${r.slot}`; };
+  assert.strictEqual(s('2026-12-12T04:59'), '2026-12-11 dinner');
+  assert.strictEqual(s('2026-12-12T05:00'), '2026-12-12 breakfast');
+  assert.strictEqual(s('2026-12-12T10:59'), '2026-12-12 breakfast');
+  assert.strictEqual(s('2026-12-12T11:00'), '2026-12-12 lunch');
+  assert.strictEqual(s('2026-12-12T15:59'), '2026-12-12 lunch');
+  assert.strictEqual(s('2026-12-12T16:00'), '2026-12-12 dinner');
+  assert.strictEqual(s('2027-01-01T00:30'), '2026-12-31 dinner'); // 跨年
+  assert.strictEqual(M.mealSlotOf('不是日期'), null);
+});
+test('前一天少早餐：隔天 16:00 以後才問；今天的不問', () => {
+  const txns = [meal('2026-12-14T12:10'), meal('2026-12-14T19:00')];
+  assert.deepStrictEqual(on14(M.missingMeals('2026-12-15T09:00', txns)), []); // 通知信還沒到
+  assert.deepStrictEqual(on14(M.missingMeals('2026-12-15T15:59', txns)), []);
+  assert.deepStrictEqual(on14(M.missingMeals('2026-12-15T16:00', txns)), ['12-14 早餐']);
+  assert.ok(!asked(M.missingMeals('2026-12-15T20:00', txns)).some((x) => x.startsWith('12-15'))); // 今天的不問
+});
+test('那天的中信通知信已經讀進來 → 不用等到 16:00', () => {
+  const txns = [meal('2026-12-14T08:30'), meal('2026-12-14T12:10', { source: 'email' })];
+  assert.deepStrictEqual(on14(M.missingMeals('2026-12-15T13:00', txns)), ['12-14 晚餐']);
+  const merged = [meal('2026-12-14T08:30'), meal('2026-12-14T19:00', { source: 'applepay', merged: true })];
+  assert.deepStrictEqual(on14(M.missingMeals('2026-12-15T13:00', merged)), ['12-14 午餐']); // Apple Pay 已跟通知信合併也算
+});
+test('不是餐飲的不算吃過；宵夜算前一天晚餐；便利商店、飲料只要是餐飲就算', () => {
+  const txns = [
+    meal('2026-12-14T08:30'),
+    meal('2026-12-14T12:10', { category: '交通' }),
+    meal('2026-12-15T00:40'), // 12/14 的宵夜
+  ];
+  assert.deepStrictEqual(on14(M.missingMeals('2026-12-15T17:00', txns)), ['12-14 午餐']);
+});
+test('回答過的不再問；設定關掉的餐不問', () => {
+  const txns = [meal('2026-12-14T12:10')];
+  const now = '2026-12-15T17:00';
+  assert.deepStrictEqual(on14(M.missingMeals(now, txns, { '2026-12-14': { breakfast: { reason: 'skipped' } } })), ['12-14 晚餐']);
+  assert.deepStrictEqual(on14(M.missingMeals(now, txns, null, { breakfast: false })), ['12-14 晚餐']);
+  assert.ok(!asked(M.missingMeals(now, txns, null, { breakfast: false })).some((x) => x.endsWith('早餐')));
+  assert.deepStrictEqual(plain(M.resolvePrefs({ lunch: false })), { breakfast: true, lunch: false, dinner: true });
+});
+test('沒回答的每天再問，只往回 7 天；12/11 以前的不問', () => {
+  const all = asked(M.missingMeals('2026-12-20T17:00', []));
+  assert.strictEqual(all[0], '12-13 早餐'); // 7 天前
+  assert.strictEqual(all[all.length - 1], '12-19 晚餐'); // 到昨天
+  assert.strictEqual(all.length, 7 * 3);
+  assert.deepStrictEqual(asked(M.missingMeals('2026-12-12T17:00', [])), ['12-11 早餐', '12-11 午餐', '12-11 晚餐']);
+  assert.deepStrictEqual(asked(M.missingMeals('2026-12-11T20:00', [])), []);
+});
+test('跨月：12/31 的晚餐在 1/1 下午問', () => {
+  const txns = [meal('2026-12-31T08:00'), meal('2026-12-31T12:00')];
+  assert.deepStrictEqual(asked(M.missingMeals('2027-01-01T16:30', txns)).slice(-1), ['12-31 晚餐']);
+});
+test('回答：只收四種；「其他」要打字，最多 50 字', () => {
+  assert.deepStrictEqual(plain(M.answerOf('voucher')), { reason: 'voucher' });
+  assert.deepStrictEqual(plain(M.answerOf('cash', '不要')), { reason: 'cash' });
+  assert.strictEqual(M.answerOf('other', '   '), null);
+  assert.strictEqual(plain(M.answerOf('other', '  公司請客 ')).note, '公司請客');
+  assert.strictEqual(plain(M.answerOf('other', '字'.repeat(80))).note.length, 50);
+  assert.strictEqual(M.answerOf('hack'), null);
+});
+
 console.log(`\n${passed} 通過，${failed} 失敗`);
 process.exit(failed ? 1 : 0);

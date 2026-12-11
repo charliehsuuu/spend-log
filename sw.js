@@ -1,10 +1,11 @@
 // 離線快取：自己的檔案「先抓網路、失敗才用快取」（有新版會立刻更新）；
 // 有版本號的 CDN 檔（Chart.js、Firebase SDK）「先用快取」。帳本資料不經過這裡。
-const CACHE = 'spend-log-v12';
+const CACHE = 'spend-log-v13';
 const SHELL = [
   './',
   './index.html',
   './budget.js',
+  './meals.js',
   './manifest.webmanifest',
   './icons/icon-192.png',
   './icons/icon-512.png',
