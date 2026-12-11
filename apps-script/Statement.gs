@@ -5,7 +5,7 @@
  *   Claude 用 tools/statements.py 讀出每筆消費、給 Charlie 確認 → 送到 doPost（action: 'statement'）。
  * 不重複記：
  *   - 同一份帳單重送：交易 ID 穩定，記過的有記號（/meta/statementRows）。
- *   - 通知信／Apple Pay／手動已經記過的同一筆消費：同一張卡、同金額、日期差 1 天內 → 跳過（matchStatementRows）。
+ *   - 通知信／Apple Pay／手動已經記過的同一筆消費：同一張卡、同金額，先配日期差 1 天內、再放寬到 3 天內 → 跳過（matchStatementRows）。
  * 這裡都是純函式，可在電腦上用 node 測試。
  */
 
@@ -77,29 +77,66 @@ function parseStatementPayload(body) {
 }
 
 /**
+ * 比對分兩輪：先配日期差 1 天內的；配不到的再放寬到 3 天內。
+ * 網購的通知信是下單（授權）那天寄的，帳單的消費日是商店請款那天，可能晚兩三天
+ * （2026/11 實例：網購通知信 11/1、帳單 11/3，舊規則只看 1 天，重複記了一筆）。
+ * 先配 1 天內的，常見的同金額消費（捷運 30、60）才不會被放寬的那一輪搶走。
+ */
+const STATEMENT_MATCH_DAYS = [1, 3];
+
+/**
  * 帳單的每一筆，找 App 裡是不是已經有同一筆消費（通知信、Apple Pay、手動記的）：
- * 同一張卡、同金額、日期差 1 天內；每筆既有交易只配一次，日期最接近的優先。
+ * 同一張卡、同金額，日期差見 STATEMENT_MATCH_DAYS；每筆既有交易只配一次，日期最接近的優先。
  * @param {{id, date, amount, card}[]} rows      parseStatementPayload 的 rows
  * @param {{id, date, amount, card, source}[]} existing  這段期間 App 裡的交易
- * @return {{row: Object, match: string|null}[]}  match = 配到的既有交易 id
+ * @param {Object=} claimed  { 既有交易 id: true }：已經被其他期帳單配過的，不再拿來配（見 claimedTxnIds）
+ * @return {{row: Object, match: string|null, diff: number|null}[]}  match = 配到的既有交易 id；diff = 日期差幾天
  */
-function matchStatementRows(rows, existing) {
-  const used = {};
+function matchStatementRows(rows, existing, claimed) {
+  const used = Object.create(null);
+  Object.keys(claimed || {}).forEach((id) => { used[id] = true; });
   const pool = (existing || []).filter((t) => t && t.id && t.source !== 'recurring' && t.source !== 'statement');
-  return rows.map((row) => {
-    let best = null;
-    let bestDiff = Infinity;
-    pool.forEach((t) => {
-      if (used[t.id] || t.card !== row.card || Math.round(Number(t.amount)) !== row.amount) return;
-      const diff = Math.abs(dayNum_(String(t.date).slice(0, 10)) - dayNum_(row.date));
-      if (diff <= 1 && diff < bestDiff) {
-        best = t;
-        bestDiff = diff;
+  const out = rows.map((row) => ({ row, match: null, diff: null }));
+  STATEMENT_MATCH_DAYS.forEach((maxDiff) => {
+    out.forEach((o) => {
+      if (o.match) return;
+      let best = null;
+      let bestDiff = Infinity;
+      pool.forEach((t) => {
+        if (used[t.id] || t.card !== o.row.card || Math.round(Number(t.amount)) !== o.row.amount) return;
+        const diff = Math.abs(dayNum_(String(t.date).slice(0, 10)) - dayNum_(o.row.date));
+        if (diff <= maxDiff && diff < bestDiff) {
+          best = t;
+          bestDiff = diff;
+        }
+      });
+      if (best) {
+        used[best.id] = true;
+        o.match = best.id;
+        o.diff = bestDiff;
       }
     });
-    if (best) used[best.id] = true;
-    return { row, match: best ? best.id : null };
   });
+  return out;
+}
+
+/**
+ * 已經被「其他」帳單配過的既有交易 id（/meta/statementRows 裡 帳單列 id → 配到的交易 id）。
+ * 放寬到 3 天後，前後兩期帳單比較可能配到同一筆通知信，所以配過的就不再用。
+ * 這份帳單自己的列不算（同一份帳單重跑時，還是可以配回原本那筆）。
+ * @param {Object=} statementRows  /meta/statementRows
+ * @param {{id}[]} ownRows         這份帳單的 rows
+ * @return {Object}  { 交易 id: true }
+ */
+function claimedTxnIds(statementRows, ownRows) {
+  const own = {};
+  (ownRows || []).forEach((r) => { own[r.id] = true; });
+  const claimed = {};
+  Object.keys(statementRows || {}).forEach((k) => {
+    const v = statementRows[k];
+    if (!own[k] && typeof v === 'string' && v) claimed[v] = true;
+  });
+  return claimed;
 }
 
 /** 帳單的一筆 → 要寫進 Firebase 的交易（createdAt 由呼叫端加） */

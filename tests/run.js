@@ -14,7 +14,7 @@ for (const f of ['Parser.gs', 'SenderCheck.gs', 'Classify.gs', 'ApplePay.gs', 'M
 vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'budget.js'), 'utf8'), ctx, { filename: 'budget.js' });
 const { parseCtbcHtml, verifyCtbcSender, classifyTxn, toFirebaseKey } = ctx;
 const { parseApplePayPayload, cardFromName, safeEqual, findMergeCandidate, shiftMinutes, mergePatchForApplePay, mergePatchForEmail } = ctx;
-const { recurringDueDate, recurringDue, recurringBackfill, lastDayOfMonth, parseStatementPayload, statementTxn, matchStatementRows } = ctx;
+const { recurringDueDate, recurringDue, recurringBackfill, lastDayOfMonth, parseStatementPayload, statementTxn, matchStatementRows, claimedTxnIds } = ctx;
 const plain = (x) => JSON.parse(JSON.stringify(x)); // 跨 vm 的物件轉成一般物件再比較
 
 let passed = 0;
@@ -379,7 +379,7 @@ test('中信帳單：每筆要帶卡別（0564／3638），ID 含卡別；富邦
   assert.strictEqual(f.rows[0].card, 'fubon_card');
   assert.strictEqual(plain(statementTxn('2026-11', f.rows[0], '購物')).card, 'fubon_card');
 });
-test('跟 App 裡已記的比對：同卡、同金額、差 1 天內才算同一筆；每筆只配一次', () => {
+test('跟 App 裡已記的比對：同卡、同金額、差 3 天內才算同一筆；每筆只配一次', () => {
   const rows = plain(parseStatementPayload({ bank: 'ctbc', month: '2026-10', rows: [
     { date: '2026-10-05', amount: 95, merchant: '店A', card: '0564' },
     { date: '2026-10-05', amount: 95, merchant: '店A', card: '0564' },
@@ -392,10 +392,46 @@ test('跟 App 裡已記的比對：同卡、同金額、差 1 天內才算同一
     { id: 'e_2', date: '2026-10-07T12:00', amount: 300, card: '0564', source: 'email' }, // 差 1 天 → 算
     { id: 'e_3', date: '2026-10-07T19:00', amount: 500, card: '0564', source: 'email' }, // 卡別不同 → 不算
     { id: 'r_1', date: '2026-10-08T12:00', amount: 60, card: '0564', source: 'recurring' }, // 固定支出不算
-    { id: 'a_1', date: '2026-10-11T09:00', amount: 60, card: '0564', source: 'applepay' }, // 差 3 天 → 不算
+    { id: 'a_1', date: '2026-10-12T09:00', amount: 60, card: '0564', source: 'applepay' }, // 差 4 天 → 不算
   ];
   const m = plain(matchStatementRows(rows, existing)).map((x) => x.match);
   assert.deepStrictEqual(m, ['e_1', null, 'e_2', null, null]);
+});
+test('網購：通知信是下單那天、帳單晚 2～3 天 → 放寬後配到，並回報差幾天', () => {
+  const rows = plain(parseStatementPayload({ bank: 'ctbc', month: '2026-11', rows: [
+    { date: '2026-11-03', amount: 1990, merchant: '測試網路商店ＥＣＡ', card: '0564' },
+    { date: '2026-11-08', amount: 450, merchant: '測試網購', card: '0564' },
+  ] })).rows;
+  const existing = [
+    { id: 'e_1', date: '2026-11-01T13:40', amount: 1990, card: '0564', source: 'email' }, // 差 2 天
+    { id: 'e_2', date: '2026-11-05T21:00', amount: 450, card: '0564', source: 'email' }, // 差 3 天
+  ];
+  const m = plain(matchStatementRows(rows, existing));
+  assert.deepStrictEqual(m.map((x) => [x.match, x.diff]), [['e_1', 2], ['e_2', 3]]);
+});
+test('先配差 1 天內的：常見的同金額消費不會被放寬的那一輪搶走', () => {
+  // 帳單 10/10 那筆 60 沒有通知信；10/8 那筆有。逐筆一次放寬到 3 天的話，10/10 會先搶走 10/8 的通知信
+  const rows = plain(parseStatementPayload({ bank: 'ctbc', month: '2026-10', rows: [
+    { date: '2026-10-10', amount: 60, merchant: '測試捷運', card: '0564' },
+    { date: '2026-10-08', amount: 60, merchant: '測試捷運', card: '0564' },
+  ] })).rows;
+  const existing = [{ id: 'e_8', date: '2026-10-08T08:10', amount: 60, card: '0564', source: 'email' }];
+  const m = plain(matchStatementRows(rows, existing));
+  assert.deepStrictEqual(m.map((x) => [x.match, x.diff]), [[null, null], ['e_8', 0]]);
+});
+test('已經被其他期帳單配過的通知信，不再拿來配；這份帳單自己配過的可以', () => {
+  const rows = plain(parseStatementPayload({ bank: 'ctbc', month: '2026-11', rows: [
+    { date: '2026-10-14', amount: 300, merchant: '測試店', card: '0564' },
+  ] })).rows;
+  const existing = [{ id: 'e_1', date: '2026-10-12T12:00', amount: 300, card: '0564', source: 'email' }];
+  const meta = { s_0564_20261012_300_aaaaaaaa_0: 'e_1', s_0564_20261001_80_bbbbbbbb_0: true };
+  const claimed = plain(claimedTxnIds(meta, rows));
+  assert.deepStrictEqual(claimed, { e_1: true });
+  assert.strictEqual(plain(matchStatementRows(rows, existing, claimed))[0].match, null);
+  // 同一份帳單重跑：自己的列配過 e_1，不算「其他帳單配過」
+  const own = plain(claimedTxnIds({ [rows[0].id]: 'e_1' }, rows));
+  assert.deepStrictEqual(own, {});
+  assert.strictEqual(plain(matchStatementRows(rows, existing, own))[0].match, 'e_1');
 });
 test('新分類：保費歸「保險」', () => {
   assert.strictEqual(classifyTxn('國泰人壽保險費', '', [], { '保險': ['人壽', '保險'] }).category, '保險');

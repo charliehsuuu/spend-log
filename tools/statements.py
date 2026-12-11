@@ -358,7 +358,10 @@ def show(st, server=None):
     by_id = {}
     rows = server['rows'] if server else st['rows']
     for r in rows:
-        tag = f"［{STATUS.get(r.get('status'), r.get('status'))}］" if server else ''
+        label = STATUS.get(r.get('status'), r.get('status'))
+        if r.get('status') == 'matched' and (r.get('diff') or 0) >= 2:  # 放寬後才配到的，標出來給 Charlie 看
+            label += f"（差 {r['diff']} 天）"
+        tag = f"［{label}］" if server else ''
         cat = f"　{r.get('category', '')}" if server else ''
         fee = f"（含手續費 {r['fee']}）" if r.get('fee') else ''
         print(f"  {tag}{r['date']}  {r['amount']:>7,}  {r.get('name') or r['merchant']}{fee}{cat}")

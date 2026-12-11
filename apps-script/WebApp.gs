@@ -84,7 +84,8 @@ function saveApplePayTxn_(parsed) {
 
 /**
  * 帳單匯入（只有 Claude 在 Mac 上會送，回 JSON，方便列出每一筆給 Charlie 確認）：
- * - 每一筆標狀態：new（要新增）／matched（通知信等已經記過同一筆）／imported（這份帳單之前匯入過）
+ * - 每一筆標狀態：new（要新增）／matched（通知信等已經記過同一筆；diff = 日期差幾天）／imported（這份帳單之前匯入過）
+ * - 已經被其他期帳單配過的通知信等，不再拿來配（claimedTxnIds）
  * - dryRun：只回清單，不寫入
  * - 寫入時只新增 new；matched 也留記號，之後重送直接跳過；在 App 刪掉的那筆不會被補回來
  */
@@ -102,8 +103,10 @@ function handleStatement_(body) {
     const userRules = loadUserRules_(uid);
     const done = fbGet_(`users/${uid}/meta/statementRows`) || {};
     const dates = parsed.rows.map((r) => r.date).sort();
-    const existing = fbTxnsBetween_(uid, shiftDay_(dates[0], -1) + 'T00:00', shiftDay_(dates[dates.length - 1], 1) + 'T23:59');
-    const rows = matchStatementRows(parsed.rows, existing).map(({ row, match }) => ({
+    const pad = Math.max.apply(null, STATEMENT_MATCH_DAYS); // 比對最多看前後幾天
+    const existing = fbTxnsBetween_(uid, shiftDay_(dates[0], -pad) + 'T00:00', shiftDay_(dates[dates.length - 1], pad) + 'T23:59');
+    const claimed = claimedTxnIds(done, parsed.rows); // 其他期帳單配過的不再用
+    const rows = matchStatementRows(parsed.rows, existing, claimed).map(({ row, match, diff }) => ({
       id: row.id,
       date: row.date,
       amount: row.amount,
@@ -113,6 +116,7 @@ function handleStatement_(body) {
       category: classifyTxn(aliasName(row.merchant), '', userRules).category,
       status: done[row.id] ? 'imported' : match ? 'matched' : 'new',
       match,
+      diff, // 配到的那筆日期差幾天（試跑清單標「差 N 天」用）
     }));
     const count = (st) => rows.filter((r) => r.status === st).length;
     const summary = `新增 ${count('new')} 筆、通知信已記過 ${count('matched')} 筆、之前已匯入 ${count('imported')} 筆`;
