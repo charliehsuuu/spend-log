@@ -686,7 +686,7 @@ test('請你確認：買很多件 → 問部門；回答過、已經是福委墊
   assert.strictEqual(CF.questions([Object.assign({}, dept, { confirmed: true })], orders, now).length, 0);
   assert.strictEqual(CF.questions([Object.assign({}, dept, { category: '福委墊款' })], orders, now).length, 0);
 });
-test('請你確認：其他 → 問分類；Apple Pay／v10 後用＋記的中信卡超過 2 天沒合併 → 待對帳', () => {
+test('請你確認：其他不問；Apple Pay／v10 後用＋記的中信卡超過 2 天沒合併 → 待對帳', () => {
   const now = '2026-12-16T12:00';
   const v10 = CF.MANUAL_MERGE_SINCE + 1000;
   const list = [
@@ -698,7 +698,7 @@ test('請你確認：其他 → 問分類；Apple Pay／v10 後用＋記的中�
     ctxn('mnOld', '2026-12-13T10:00', { source: 'manual', card: '0564', createdAt: v10 - 2 * 86400000 }), // v10 之前記的
     ctxn('cash', '2026-12-13T10:00', { source: 'manual', card: 'cash', createdAt: v10 }), // 現金不會有通知信
   ];
-  assert.deepStrictEqual(plain(CF.questions(list, {}, now)).map((x) => [x.kind, x.txn.id]), [['other', 'o'], ['reconcile', 'ap'], ['reconcile', 'mn']]);
+  assert.deepStrictEqual(plain(CF.questions(list, {}, now)).map((x) => [x.kind, x.txn.id]), [['reconcile', 'ap'], ['reconcile', 'mn']]);
 });
 
 console.log(`\n${passed} 通過，${failed} 失敗`);

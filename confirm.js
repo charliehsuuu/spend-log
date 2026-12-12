@@ -1,10 +1,10 @@
 /**
  * 首頁「🔔 請你確認」（2A，2026/12/13 Charlie）：App 自動判斷，判斷不出來的才問。純函式：App 和 tests/run.js 共用。
  *
- * 會問的三種（同一筆只問一次，照這個順序）：
+ * 預設全部算個人消費、自動記，不問。只問兩種很少發生的（同一筆只問一次）：
  *   dept      看起來像部門開銷：配到的網購訂單裡，同一樣東西買 3 件以上 →「這是福委墊款嗎？是／不是」
  *   reconcile 對不上帳：Apple Pay、或用＋記的中信卡，超過 2 天還沒跟銀行通知信合併
- *   other     分類判斷不出來（「其他」）
+ * 分類「其他」不問（1.10.1，2026/12/13 Charlie：太多筆、花時間；反正算個人消費）
  * 回答過（txn.confirmed = true）就不再問。
  */
 (function (root) {
@@ -68,7 +68,7 @@
    * @param {Object[]} txns   最近的交易（App 給最近 60 天的）
    * @param {Object|null} orders
    * @param {string} now      台灣時間 'YYYY-MM-DDTHH:mm'
-   * @return {{kind: 'dept'|'reconcile'|'other', txn: Object, order?: Object}[]}  新的在前
+   * @return {{kind: 'dept'|'reconcile', txn: Object, order?: Object}[]}  新的在前
    */
   function questions(txns, orders, now) {
     const out = [];
@@ -78,7 +78,6 @@
       const o = isAdv ? null : matchOrder(t, orders);
       if (o && looksDept(o)) out.push({ kind: 'dept', txn: t, order: o });
       else if (needsReconcile(t, now)) out.push({ kind: 'reconcile', txn: t });
-      else if (t.category === '其他') out.push({ kind: 'other', txn: t });
     }
     return out.sort((a, b) => String(b.txn.date).localeCompare(String(a.txn.date)));
   }
