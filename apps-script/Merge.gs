@@ -63,6 +63,20 @@ function mergePatchForApplePay(applePayTxn, emailRow, emailMsgId, reclassified) 
 }
 
 /**
+ * v10（2026/12/13 Charlie）：信件列併進用＋手動記的交易（同卡、同金額、3 天內）。
+ * 手動記的店名、分類（例如福委墊款）、備註、已請款都照舊，只補上銀行的資訊。
+ */
+function mergePatchForManual(manualTxn, emailRow, emailMsgId) {
+  return {
+    storeType: emailRow.storeType || '',
+    txnType: emailRow.txnType || '',
+    emailMsgId,
+    emailMerchant: emailRow.merchant || '',
+    merged: true,
+  };
+}
+
+/**
  * Apple Pay 晚到、併進既有的 Email 交易：店名換成 Apple Pay 的，銀行店名移到 emailMerchant。
  */
 function mergePatchForEmail(emailTxn, applePayTxn, reclassified) {

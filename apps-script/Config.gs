@@ -13,6 +13,7 @@ const CONFIG = {
   LABEL_SKIPPED: '記帳略過',
   LOOKBACK_DAYS: 60,
   MERGE_WINDOW_MIN: 10, // SPEC 第 6 節：Apple Pay 與 Email 時間差 10 分鐘內才合併
+  MANUAL_MERGE_WINDOW_MIN: 3 * 24 * 60, // v10：用＋手動記的，跟通知信差 3 天內就合併（手動記的時間不一定準；2026/12/13 Charlie）
   MAX_RUN_MS: 5 * 60 * 1000, // Apps Script 單次上限 6 分鐘，留 1 分鐘緩衝
 };
 

@@ -88,10 +88,12 @@ function processMessage_(id, ctx) {
   if (parsed.errors.length) throw new Error(parsed.errors.join('；'));
   if (!parsed.rows.length) throw new Error('信裡找不到交易表格');
 
-  // SPEC 第 6 節：先撈出這封信時間範圍（前後 10 分鐘）內的交易，給合併用
+  // SPEC 第 6 節：先撈出這封信時間範圍內的交易，給合併用（Apple Pay 前後 10 分鐘；手動記的前後 3 天，v10）
   const win = CONFIG.MERGE_WINDOW_MIN;
+  const manualWin = CONFIG.MANUAL_MERGE_WINDOW_MIN;
+  const fetchWin = Math.max(win, manualWin);
   const dates = parsed.rows.map((r) => r.date).sort();
-  const candidates = ctx.dryRun ? [] : fbTxnsBetween_(ctx.uid, shiftMinutes(dates[0], -win), shiftMinutes(dates[dates.length - 1], win));
+  const candidates = ctx.dryRun ? [] : fbTxnsBetween_(ctx.uid, shiftMinutes(dates[0], -fetchWin), shiftMinutes(dates[dates.length - 1], fetchWin));
   const used = {};
 
   const updates = {};
@@ -114,6 +116,17 @@ function processMessage_(id, ctx) {
       const patch = mergePatchForApplePay(ap, row, id, c.category);
       Object.keys(patch).forEach((k) => { updates[`txns/${ap.id}/${k}`] = patch[k]; });
       updates[`meta/mergedEmailRows/${txnId}`] = ap.id;
+      ctx.stats.merged++;
+      return;
+    }
+
+    // v10：沒有 Apple Pay 筆 → 找同卡、同金額、3 天內、用＋手動記的 → 併進那筆（不會重複記，分類照手動選的）
+    const mn = findMergeCandidate({ date: row.date, amount: row.amount, card: row.last4 }, candidates, 'manual', manualWin, used);
+    if (mn) {
+      used[mn.id] = true;
+      const patch = mergePatchForManual(mn, row, id);
+      Object.keys(patch).forEach((k) => { updates[`txns/${mn.id}/${k}`] = patch[k]; });
+      updates[`meta/mergedEmailRows/${txnId}`] = mn.id;
       ctx.stats.merged++;
       return;
     }

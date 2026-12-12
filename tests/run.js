@@ -290,6 +290,22 @@ test('Apple Pay 晚到、併進既有的 Email 交易：店名換成 Apple Pay �
   const p = plain(mergePatchForEmail(email, { merchant: '摩斯漢堡 測試店' }, '餐飲'));
   assert.deepStrictEqual(p, { merchant: '摩斯漢堡 測試店', merchantRaw: '摩斯漢堡 測試店', emailMerchant: '連支＊餐廳', merged: true, category: '餐飲' });
 });
+test('v10：通知信併進用＋記的（同卡、同金額、3 天內）；分類、店名照手動的', () => {
+  const W = ctx.CONFIG ? ctx.CONFIG.MANUAL_MERGE_WINDOW_MIN : 3 * 24 * 60;
+  const man = (id, date, amount, card, extra) => Object.assign(apTxn(id, date, amount, card), { source: 'manual' }, extra || {});
+  const t = { date: '2026-12-13T09:00', amount: 2396, card: '0564' };
+  const cands = [man('m1', '2026-12-12T23:05', 2396, '0564', { category: '福委墊款', merchant: 'momo 衛生紙' })];
+  assert.strictEqual(findMergeCandidate(t, cands, 'manual', W).id, 'm1');
+  const none = (c) => assert.strictEqual(findMergeCandidate(t, [c], 'manual', W), null, JSON.stringify(c));
+  none(man('x', '2026-12-09T08:00', 2396, '0564')); // 超過 3 天
+  none(man('x', '2026-12-12T23:05', 2396, '3638')); // 不同卡
+  none(man('x', '2026-12-12T23:05', 2396, 'cash')); // 現金不會跟信合併
+  none(man('x', '2026-12-12T23:05', 2395, '0564')); // 金額不同
+  none(man('x', '2026-12-12T23:05', 2396, '0564', { merged: true })); // 已經合併過
+  none(Object.assign(man('x', '2026-12-12T23:05', 2396, '0564'), { source: 'recurring' })); // 固定支出不動
+  const p = plain(ctx.mergePatchForManual(cands[0], { merchant: '連支＊ｍｏｍｏ', storeType: '百貨賣場', txnType: '非實體卡交易' }, 'msg9'));
+  assert.deepStrictEqual(p, { storeType: '百貨賣場', txnType: '非實體卡交易', emailMsgId: 'msg9', emailMerchant: '連支＊ｍｏｍｏ', merged: true });
+});
 
 console.log('\nRecurring（固定支出）');
 const mortgage = { name: '測試房貸', amount: 10000, day: 'end', category: '房貸', card: 'fubon', startMonth: '2026-12', active: true };
