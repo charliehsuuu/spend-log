@@ -15,7 +15,14 @@ function importFromGmail() {
     } catch (err) {
       console.error(JSON.stringify({ event: 'recurring_error', reason: String((err && err.message) || err).slice(0, 300) }));
     }
-    return runImport_({ dryRun: false });
+    const result = runImport_({ dryRun: false });
+    // 2A：順便讀網購訂單信（Orders.gs）；出錯只記 log，不影響記帳
+    try {
+      importOrders_({ dryRun: false });
+    } catch (err) {
+      console.error(JSON.stringify({ event: 'orders_error', reason: String((err && err.message) || err).slice(0, 300) }));
+    }
+    return result;
   } finally {
     lock.releaseLock();
   }

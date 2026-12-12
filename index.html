@@ -15,6 +15,7 @@
 <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js" defer></script>
 <script src="budget.js" defer></script>
 <script src="meals.js" defer></script>
+<script src="confirm.js" defer></script>
 <style>
 :root {
   --bg: #f3f6fb;
@@ -156,6 +157,18 @@ input, select { font: inherit; color: inherit; font-size: 16px; }
 .sp-list li:last-child button { border-bottom: 0; }
 .sp-list .amt { font-weight: 800; white-space: nowrap; }
 .sp-list small { color: var(--muted); font-size: 12px; }
+.bud-confirm { background: linear-gradient(135deg, #fff8e6 0%, #fffdf6 100%); border-color: #f3dc9c; }
+.cf-list { list-style: none; }
+.cf-item { padding: 8px 0; border-bottom: 1px solid var(--surface2); }
+.cf-item:last-child { border-bottom: 0; }
+.cf-open { display: block; width: 100%; text-align: left; }
+.cf-line { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; font-size: 14px; }
+.cf-line small { color: var(--muted); font-size: 12px; }
+.cf-line .amt { font-weight: 800; white-space: nowrap; }
+.cf-why { font-size: 13px; color: var(--muted); margin-top: 2px; }
+.cf-ask { display: flex; align-items: center; gap: 8px; margin-top: 6px; font-size: 14px; font-weight: 700; }
+.cf-ask span { flex: 1; }
+.cf-btn { padding: 6px 16px; min-height: 0; }
 .tag.adv { background: #e0f3f7; color: #1d6b7a; }
 .adv-sum { font-size: 15px; font-weight: 700; margin: 2px 0 4px; }
 .adv-sum.due .num { color: #1d6b7a; }
@@ -450,7 +463,7 @@ input, select { font: inherit; color: inherit; font-size: 16px; }
       <button class="icon-btn" data-close aria-label="關閉">✕</button>
     </div>
     <p id="edit-src" class="note"></p>
-    <p id="edit-reconcile" class="hint" hidden>⚠️ 待對帳：超過 2 天還沒收到銀行通知信。可能是刷卡被拒或取消、金額跟銀行不同（例如加油、外幣），或用了其他卡。如果確定是重複的，可以刪除這筆。</p>
+    <p id="edit-reconcile" class="hint" hidden>⚠️ 待對帳：超過 2 天還沒跟銀行通知信對上。可能是刷卡被拒或取消、金額跟銀行不同（例如加油、外幣），或付款方式選錯卡。如果確定是重複的，可以刪除這筆；沒問題就按儲存。</p>
     <div id="edit-fixed" class="card note mt"></div>
     <div id="edit-manual">
       <label class="field"><span>金額</span><input id="edit-amount" class="input num" type="number" inputmode="numeric" step="1"></label>
@@ -520,7 +533,7 @@ const firebaseConfig = {
   appId: '1:833479142427:web:1d2bb46bbb4e5093065cbe',
 };
 
-const APP_VERSION = '1.9.1';
+const APP_VERSION = '1.10.0';
 const TZ = 'Asia/Taipei';
 
 const CATEGORIES = [
@@ -567,8 +580,9 @@ function shiftLocal(s, deltaMin) {
 }
 
 /** SPEC 第 6 節「待對帳」：Apple Pay 交易超過 2 天還沒跟銀行通知合併（只提示，不自動刪） */
+// 待對帳：Apple Pay、或用＋記的中信卡（v10 之後），超過 2 天還沒跟銀行通知信合併（confirm.js）
 function needsReconcile(t) {
-  return t.source === 'applepay' && !t.merged && t.date < shiftLocal(taipeiNow(), -2 * 24 * 60);
+  return typeof SpendConfirm !== 'undefined' && SpendConfirm.needsReconcile(t, taipeiNow());
 }
 
 const SOURCES = {
@@ -656,6 +670,10 @@ const state = {
   mealPrefsUnsub: null,
   advances: null, // 所有月份的福委墊款（首頁「待請款」不分月份）；還沒讀到是 null
   advUnsub: null,
+  recent: [], // 最近 60 天的交易：首頁「請你確認」用（不受看哪個月影響）
+  recentUnsub: null,
+  orders: null, // /users/{uid}/orders：網購訂單的品項（Apps Script 讀訂單信寫的）
+  ordUnsub: null,
 };
 let auth, db, chart;
 let chartEmpty = true;
@@ -713,6 +731,7 @@ function start() {
     stopBudgets();
     stopStatements();
     stopAdvances();
+    stopConfirm();
     stopMealPrefs();
     closeOverlay('#ov-meal');
     state.loaded = false;
@@ -759,6 +778,7 @@ function denyAccess() {
   stopBudgets();
   stopStatements();
   stopAdvances();
+  stopConfirm();
   stopMealPrefs();
   signOut(auth);
 }
@@ -802,6 +822,7 @@ function listenMonth() {
       if (!state.budUnsub) listenBudgets();
       if (!state.stmtUnsub) listenStatements();
       if (!state.advUnsub) listenAdvances();
+      if (!state.recentUnsub) listenConfirm();
       if (!state.mealPrefsUnsub) listenMealPrefs();
       setTimeout(checkMeals, 600); // 畫面先出來再問
     }
@@ -832,6 +853,7 @@ function normalize(id, t) {
     cardName: String(t.cardName || ''),
     emailMerchant: String(t.emailMerchant || ''),
     reimbursed: !!t.reimbursed,
+    confirmed: !!t.confirmed, // 「請你確認」回答過了（1.10.0）
   };
 }
 
@@ -1046,6 +1068,29 @@ function listenStatements() {
     state.stmts = snap.val() || {};
     renderBudget();
   }, (err) => console.error('Statements read error:', err));
+}
+
+// 「請你確認」（1.10.0）：最近 60 天的交易＋網購訂單，不管首頁在看哪個月都會問
+function listenConfirm() {
+  stopConfirm();
+  const since = shiftLocal(taipeiNow(), -60 * 24 * 60);
+  state.recentUnsub = onValue(query(txnsRef(), orderByChild('date'), startAt(since)), (snap) => {
+    const list = [];
+    snap.forEach((child) => { list.push(normalize(child.key, child.val())); });
+    state.recent = list;
+    renderBudget();
+  }, (err) => console.error('Recent read error:', err));
+  state.ordUnsub = onValue(ref(db, `users/${state.user.uid}/orders`), (snap) => {
+    state.orders = snap.val() || {};
+    renderBudget();
+  }, (err) => console.error('Orders read error:', err));
+}
+
+function stopConfirm() {
+  if (state.recentUnsub) { state.recentUnsub(); state.recentUnsub = null; }
+  if (state.ordUnsub) { state.ordUnsub(); state.ordUnsub = null; }
+  state.recent = [];
+  state.orders = null;
 }
 
 // 福委墊款（1.9.0）：用分類查所有月份的，這樣上個月墊、還沒請款的也看得到
@@ -1304,9 +1349,11 @@ function renderBudget() {
   if (typeof SpendBudget === 'undefined') { box.innerHTML = ''; box.hidden = true; return; }
   const adv = SpendBudget.advanceSummary(state.advances, state.txns, state.ym);
   const hasAdv = adv.pending.items.length || adv.done.items.length;
-  if (!state.txns.length && !rem && !hasAdv) { box.innerHTML = ''; box.hidden = true; return; }
+  const qs = typeof SpendConfirm !== 'undefined' ? SpendConfirm.questions(state.recent, state.orders, taipeiNow()) : [];
+  if (!state.txns.length && !rem && !hasAdv && !qs.length) { box.innerHTML = ''; box.hidden = true; return; }
   const m = SpendBudget.summarizeMonth(state.txns, state.ym, today, state.budgets);
   const parts = [];
+  if (qs.length) parts.push(confirmBlockHTML(qs));
   if (rem) {
     const name = `玉山 ${rem.ym}`;
     parts.push(`<div class="bud-block remind">
@@ -1365,6 +1412,38 @@ function renderBudget() {
   }
   box.innerHTML = parts.join('');
   box.hidden = !parts.length;
+}
+
+// 「🔔 請你確認」：自動判斷不出來的才問；回答完就消失
+function confirmBlockHTML(qs) {
+  const row = (q) => {
+    const t = q.txn;
+    const head = `<span>${esc(advDayLabel(t.date))} ${esc(displayName(t))} <small>${esc(cardText(t))}</small></span><span class="amt num">${money(t.amount)}</span>`;
+    if (q.kind === 'dept') {
+      return `<li class="cf-item">
+        <div class="cf-line">${head}</div>
+        <div class="cf-why">🛒 ${esc(SpendConfirm.itemsText(q.order))}</div>
+        <div class="cf-ask"><span>這是福委墊款嗎？</span>
+          <button type="button" class="btn btn-solid cf-btn" data-ans="yes" data-id="${esc(t.id)}">是</button>
+          <button type="button" class="btn cf-btn" data-ans="no" data-id="${esc(t.id)}">不是</button></div>
+      </li>`;
+    }
+    const why = q.kind === 'reconcile' ? '⚠️ 超過 2 天還沒跟銀行通知信對上，點一下看看' : '❓ 分類判斷不出來，點一下選分類';
+    return `<li class="cf-item"><button type="button" class="cf-open" data-id="${esc(t.id)}">
+        <div class="cf-line">${head}</div><div class="cf-why">${why}</div></button></li>`;
+  };
+  return `<div class="bud-block bud-confirm">
+    <div class="bud-head"><span>🔔 請你確認</span><small>${qs.length} 筆</small></div>
+    <ul class="cf-list">${qs.map(row).join('')}</ul>
+  </div>`;
+}
+
+/** 回答「這是福委墊款嗎？」 */
+function answerDept(id, yes) {
+  const patch = yes ? { category: SpendBudget.ADVANCE_CAT, confirmed: true } : { confirmed: true };
+  update(txnRef(id), patch)
+    .then(() => toast(yes ? '已改成福委墊款，不算個人消費' : '好，算個人消費'))
+    .catch((err) => toast('更新失敗：' + (err.code || err.message)));
 }
 
 /** 福委待請款可能是別的月份：不是這個月的就把月份也寫出來 */
@@ -1645,7 +1724,8 @@ $('#add-save').addEventListener('click', () => {
 let editing = null;
 
 function openEdit(id) {
-  const t = state.txns.find((x) => x.id === id) || (state.advances || []).find((x) => x.id === id); // 待請款可能是別的月份
+  // 待請款、請你確認的可能是別的月份
+  const t = state.txns.find((x) => x.id === id) || (state.advances || []).find((x) => x.id === id) || state.recent.find((x) => x.id === id);
   if (!t) return;
   editing = { ...t, newCat: catOf(t.category).id, newCard: t.card || 'cash' };
   const manual = EDITABLE_SOURCES.includes(t.source);
@@ -1665,6 +1745,8 @@ function openEdit(id) {
   if (t.merchantRaw && t.merchantRaw !== t.merchant) raw.push(`原始店名：${t.merchantRaw}`);
   if (t.emailMerchant && t.emailMerchant !== t.merchant) raw.push(`銀行通知的店名：${t.emailMerchant}`);
   if (t.storeType || t.txnType) raw.push(`商店類型：${[t.storeType, t.txnType].filter(Boolean).join('／')}`);
+  const order = typeof SpendConfirm !== 'undefined' ? SpendConfirm.matchOrder(t, state.orders) : null;
+  if (order) raw.push(`訂單品項：${SpendConfirm.itemsText(order, 5)}`);
   $('#edit-raw').textContent = raw.join('\n');
   $('#edit-raw').hidden = !raw.length;
   $('#edit-reconcile').hidden = !needsReconcile(t);
@@ -1701,6 +1783,7 @@ $('#edit-save').addEventListener('click', () => {
     note: $('#edit-note').value.trim().slice(0, 100),
     // 不是福委墊款就把欄位拿掉（null = Firebase 刪除這個欄位）
     reimbursed: editing.newCat === SpendBudget.ADVANCE_CAT && $('#edit-reimb').checked ? true : null,
+    confirmed: true, // 自己看過、存過 → 不再出現在「請你確認」
   };
   if (EDITABLE_SOURCES.includes(editing.source)) {
     const amount = Math.round(Number($('#edit-amount').value));
@@ -1778,6 +1861,8 @@ $('#cat-list').addEventListener('click', (e) => {
   if (c) openCategory(c);
 });
 $('#budget-box').addEventListener('click', (e) => {
+  const ans = e.target.closest('[data-ans]');
+  if (ans) { answerDept(ans.dataset.id, ans.dataset.ans === 'yes'); return; }
   const id = e.target.closest('[data-id]')?.dataset.id;
   if (id) openEdit(id);
 });

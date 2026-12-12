@@ -7,7 +7,7 @@ const vm = require('vm');
 const assert = require('assert');
 
 const ctx = vm.createContext({ console });
-for (const f of ['Parser.gs', 'SenderCheck.gs', 'Classify.gs', 'ApplePay.gs', 'Merge.gs', 'Recurring.gs', 'Statement.gs']) {
+for (const f of ['Parser.gs', 'SenderCheck.gs', 'Classify.gs', 'ApplePay.gs', 'Merge.gs', 'Recurring.gs', 'Statement.gs', 'Orders.gs']) {
   vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'apps-script', f), 'utf8'), ctx, { filename: f });
 }
 // App 的花費提醒計算（第 4 階段）
@@ -637,6 +637,68 @@ test('回答：只收四種；「其他」要打字，最多 50 字', () => {
   assert.strictEqual(plain(M.answerOf('other', '  公司請客 ')).note, '公司請客');
   assert.strictEqual(plain(M.answerOf('other', '字'.repeat(80))).note.length, 50);
   assert.strictEqual(M.answerOf('hack'), null);
+});
+
+// ---------- 1.10.0：網購訂單＋請你確認（Orders.gs、confirm.js）----------
+console.log('\n請你確認（Orders.gs、confirm.js）');
+vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'confirm.js'), 'utf8'), ctx, { filename: 'confirm.js' });
+const CF = ctx.SpendConfirm;
+// 結構照真實 momo 訂單確認信做的假資料
+const momoHtml = (lines) => `<html><body><table><tr><td>親愛的*嘉*先生/小姐 您好: momo已收到您的訂單26121299990000，我們將盡快…</td></tr>
+  <tr><td><b>訂單編號：</b></td><td><a href="https://www.momoshop.com.tw/x">26121299990000</a></td></tr>
+  <tr><td><b>訂單日期：</b></td><td>2026/12/12 23:05</td></tr>
+  <tr><td><b>訂購商品：</b></td></tr><tr><td>${lines.join('<br>')}</td></tr>
+  <tr><td>查看完整訂單內容請至<a href="#">會員中心 &gt; 訂單/退換貨</a>。</td></tr></table></body></html>`;
+test('momo 訂單信：編號、時間、品項（同一編號出現幾次就是幾件）', () => {
+  const tp = '[11112222]【測試牌】三層抽取式衛生紙(120抽x24包)';
+  const r = plain(ctx.parseMomoOrder(momoHtml([tp, tp, tp, tp, '[33334444]【測試】濾芯(12入裝)'])));
+  assert.strictEqual(r.ok, true, r.reason);
+  assert.strictEqual(r.orderNo, '26121299990000');
+  assert.strictEqual(r.date, '2026-12-12T23:05');
+  assert.deepStrictEqual(r.items, [{ name: '【測試牌】三層抽取式衛生紙(120抽x24包)', qty: 4 }, { name: '【測試】濾芯(12入裝)', qty: 1 }]);
+  assert.strictEqual(ctx.orderLooksDept(r.items), true);
+  assert.strictEqual(ctx.orderLooksDept([{ name: 'x', qty: 2 }]), false);
+});
+test('momo 訂單信：Gmail 轉成文字的格式也讀得懂；缺欄位會說哪裡不對', () => {
+  const txt = '| 訂單編號： | [26121299990000](https://x) |\n| 訂單日期： | 2026/12/05 23:13 |\n| 訂購商品： |\n| [12638823]【測試】濾芯(12入裝) |\n\n| 查看完整訂單內容請至';
+  const r = plain(ctx.parseMomoOrder(txt));
+  assert.deepStrictEqual([r.ok, r.date, r.items.length, r.items[0].qty], [true, '2026-12-05T23:13', 1, 1]);
+  assert.strictEqual(ctx.parseMomoOrder('訂單日期：2026/12/05 23:13').reason, '找不到訂單編號');
+});
+const ctxn = (id, date, extra) => Object.assign({ id, date, amount: 100, category: '日用', source: 'email', card: '0564', merchant: '', merchantRaw: '', emailMerchant: '', merged: false, confirmed: false, createdAt: 0 }, extra || {});
+const orders = {
+  momo_1: { shop: 'momo', date: '2026-12-12T23:05', items: [{ name: '【科克蘭】衛生紙', qty: 4 }] },
+  momo_2: { shop: 'momo', date: '2026-12-05T23:13', items: [{ name: '【BRITA】濾芯', qty: 1 }] },
+};
+test('配對訂單：中信店名「富邦ｍｏｍｏ－ＥＣ」（全形）、30 分鐘內', () => {
+  const t = ctxn('a', '2026-12-12T23:06', { merchant: '富邦ｍｏｍｏ－ＥＣ', merchantRaw: '富邦ｍｏｍｏ－ＥＣ' });
+  assert.strictEqual(CF.matchOrder(t, orders).id, 'momo_1');
+  assert.strictEqual(CF.matchOrder(Object.assign({}, t, { date: '2026-12-12T23:40' }), orders), null); // 超過 30 分鐘
+  assert.strictEqual(CF.matchOrder(Object.assign({}, t, { merchant: '全聯', merchantRaw: '全聯' }), orders), null); // 不是 momo
+});
+test('請你確認：買很多件 → 問部門；回答過、已經是福委墊款的不問；一件的不問', () => {
+  const now = '2026-12-13T12:00';
+  const dept = ctxn('a', '2026-12-12T23:05', { merchant: '富邦ｍｏｍｏ－ＥＣ' });
+  const one = ctxn('b', '2026-12-05T23:13', { merchant: '富邦ｍｏｍｏ－ＥＣ' });
+  const q = plain(CF.questions([dept, one], orders, now));
+  assert.deepStrictEqual(q.map((x) => [x.kind, x.txn.id]), [['dept', 'a']]);
+  assert.strictEqual(CF.itemsText(q[0].order), '衛生紙 ×4');
+  assert.strictEqual(CF.questions([Object.assign({}, dept, { confirmed: true })], orders, now).length, 0);
+  assert.strictEqual(CF.questions([Object.assign({}, dept, { category: '福委墊款' })], orders, now).length, 0);
+});
+test('請你確認：其他 → 問分類；Apple Pay／v10 後用＋記的中信卡超過 2 天沒合併 → 待對帳', () => {
+  const now = '2026-12-16T12:00';
+  const v10 = CF.MANUAL_MERGE_SINCE + 1000;
+  const list = [
+    ctxn('o', '2026-12-15T10:00', { category: '其他' }),
+    ctxn('ap', '2026-12-13T10:00', { source: 'applepay' }),
+    ctxn('apNew', '2026-12-15T10:00', { source: 'applepay' }), // 還沒滿 2 天
+    ctxn('apOk', '2026-12-13T10:00', { source: 'applepay', merged: true }),
+    ctxn('mn', '2026-12-13T10:00', { source: 'manual', card: '0564', createdAt: v10 }),
+    ctxn('mnOld', '2026-12-13T10:00', { source: 'manual', card: '0564', createdAt: v10 - 2 * 86400000 }), // v10 之前記的
+    ctxn('cash', '2026-12-13T10:00', { source: 'manual', card: 'cash', createdAt: v10 }), // 現金不會有通知信
+  ];
+  assert.deepStrictEqual(plain(CF.questions(list, {}, now)).map((x) => [x.kind, x.txn.id]), [['other', 'o'], ['reconcile', 'ap'], ['reconcile', 'mn']]);
 });
 
 console.log(`\n${passed} 通過，${failed} 失敗`);

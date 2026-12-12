@@ -6,6 +6,7 @@
  * - Apps Script 網頁應用程式無法設定 HTTP 狀態碼：成功失敗都回 200。
  *   成功的句子以「已記帳」開頭，失敗的以「記帳失敗：」開頭。
  * - log 只記事件和原因，不記 token、店名、金額。
+ * - body.action === 'orders'：讀網購訂單信（Orders.gs），Claude 在 Mac 上試跑用；回 JSON，不含品項名稱。
  * - body.action === 'statement'：信用卡帳單匯入（Statement.gs，SPEC 第 4.2 節），由 Claude 在 Mac 上送，一樣要 token。
  */
 function doPost(e) {
@@ -23,6 +24,7 @@ function doPost(e) {
     return textReply_('記帳失敗：驗證失敗');
   }
   if (body.action === 'statement') return handleStatement_(body);
+  if (body.action === 'orders') return handleOrders_(body);
 
   const parsed = parseApplePayPayload(body, taipeiNow_());
   if (!parsed.ok) {
@@ -153,6 +155,16 @@ function textReply_(message) {
 }
 
 /** 現在的台灣時間 'YYYY-MM-DDTHH:mm' */
+function handleOrders_(body) {
+  try {
+    const r = importOrders_({ dryRun: body.dryRun !== false });
+    return ContentService.createTextOutput(JSON.stringify(r)).setMimeType(ContentService.MimeType.JSON);
+  } catch (err) {
+    console.error(JSON.stringify({ event: 'orders_error', reason: String((err && err.message) || err).slice(0, 300) }));
+    return textReply_('讀訂單失敗：' + String((err && err.message) || err).slice(0, 200));
+  }
+}
+
 function taipeiNow_() {
   return Utilities.formatDate(new Date(), 'Asia/Taipei', "yyyy-MM-dd'T'HH:mm");
 }
