@@ -517,6 +517,35 @@ test('一個月：購物・日用合併算、退款扣回、特殊不算進預�
   assert.deepStrictEqual(off.budgets.map((b) => b.id), ['food']);
   assert.strictEqual(plain(B.summarizeMonth([tx('2026-12-02', 7500, '餐飲')], '2026-12', '2026-12-03', null)).worst, 'bad');
 });
+test('福委墊款：不算總額、預算、固定支出占比、特殊支出', () => {
+  const txns = [
+    tx('2026-12-01', 10000, '房貸'), tx('2026-12-02', 600, '日用'),
+    tx('2026-12-13', 2396, '福委墊款'), tx('2026-12-13', 500, '福委墊款'),
+  ];
+  const m = plain(B.summarizeMonth(txns, '2026-12', '2026-12-13', null));
+  assert.deepStrictEqual([m.total, m.count], [10600, 2]);
+  assert.deepStrictEqual(m.budgets.map((b) => [b.id, b.spent]), [['food', 0], ['shop', 600]]);
+  assert.strictEqual(m.fixed.share, 10000 / 10600);
+  assert.deepStrictEqual(plain(B.personal(txns)).map((t) => t.category), ['房貸', '日用']);
+});
+test('福委墊款：待請款不分月份、已請款只列這個月、改掉分類的不殘留', () => {
+  const a = (id, date, amount, reimbursed, category = '福委墊款') => ({ id, date: date + 'T12:00', amount, category, reimbursed });
+  const all = [
+    a('old', '2026-11-20', 800, false), // 上個月墊、還沒拿回來 → 要看得到
+    a('oldDone', '2026-11-21', 300, true), // 上個月、已請款 → 不列
+    a('tp', '2026-12-13', 2396, false),
+    a('done', '2026-12-05', 450, true),
+    a('changed', '2026-12-06', 999, false), // 查詢結果還是舊的，但這個月已經改成日用
+  ];
+  const month = [all[2], all[3], a('changed', '2026-12-06', 999, false, '日用'), a('x', '2026-12-01', 100, false, '餐飲')];
+  const s = plain(B.advanceSummary(all, month, '2026-12'));
+  assert.deepStrictEqual(s.pending.items.map((t) => t.id), ['old', 'tp']);
+  assert.strictEqual(s.pending.total, 3196);
+  assert.deepStrictEqual(s.done.items.map((t) => t.id), ['done']);
+  assert.strictEqual(s.done.total, 450);
+  // 查詢還沒回來（null）：只用這個月的
+  assert.deepStrictEqual(plain(B.advanceSummary(null, month, '2026-12')).pending.items.map((t) => t.id), ['tp']);
+});
 test('玉山帳單提醒：10 號以後、上個月還沒匯入才出現；跨年也算對', () => {
   assert.strictEqual(B.statementReminder('2026-12-09', {}), null); // 還沒到 10 號
   assert.deepStrictEqual(plain(B.statementReminder('2026-12-10', { esun_202610: { rows: 1 } })), { bank: 'esun', ym: '2026-11', month: 11, key: 'esun_202611' });

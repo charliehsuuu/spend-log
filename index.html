@@ -156,6 +156,11 @@ input, select { font: inherit; color: inherit; font-size: 16px; }
 .sp-list li:last-child button { border-bottom: 0; }
 .sp-list .amt { font-weight: 800; white-space: nowrap; }
 .sp-list small { color: var(--muted); font-size: 12px; }
+.tag.adv { background: #e0f3f7; color: #1d6b7a; }
+.adv-sum { font-size: 15px; font-weight: 700; margin: 2px 0 4px; }
+.adv-sum.due .num { color: #1d6b7a; }
+.adv-done { margin-top: 6px; font-size: 14px; }
+.adv-done summary { cursor: pointer; color: var(--muted); }
 .bud-block.remind { background: linear-gradient(135deg, #eef3ff 0%, #e8f7f1 100%); border-color: #c7d6ff; }
 .remind-btn { display: flex; align-items: center; justify-content: center; width: 100%; margin-top: 8px; text-decoration: none; }
 .remind-steps { margin-top: 8px; font-size: 13px; color: var(--muted); }
@@ -454,6 +459,7 @@ input, select { font: inherit; color: inherit; font-size: 16px; }
     <label class="field"><span>店名</span><input id="edit-merchant" class="input" maxlength="60" autocomplete="off"></label>
     <p id="edit-raw" class="note" style="margin:4px 4px 0;white-space:pre-line"></p>
     <div class="field"><span>分類</span><div id="edit-cats" class="cat-grid"></div></div>
+    <label id="edit-reimb-wrap" class="check" hidden><input type="checkbox" id="edit-reimb"><span>已請款（錢已經拿回來了）</span></label>
     <label id="edit-rule-wrap" class="check"><input type="checkbox" id="edit-rule"><span>以後「<span id="edit-rule-name"></span>」都歸這類（這個月同一家店也一起改）</span></label>
     <label class="field"><span>備註</span><input id="edit-note" class="input" maxlength="100" autocomplete="off"></label>
     <div class="sheet-actions">
@@ -501,7 +507,7 @@ input, select { font: inherit; color: inherit; font-size: 16px; }
 <script type="module">
 import { initializeApp } from 'https://www.gstatic.com/firebasejs/10.12.0/firebase-app.js';
 import { getAuth, GoogleAuthProvider, signInWithPopup, signInWithRedirect, getRedirectResult, signOut, onAuthStateChanged } from 'https://www.gstatic.com/firebasejs/10.12.0/firebase-auth.js';
-import { getDatabase, ref, query, orderByChild, orderByKey, startAt, endAt, onValue, get, push, set, update, remove, serverTimestamp } from 'https://www.gstatic.com/firebasejs/10.12.0/firebase-database.js';
+import { getDatabase, ref, query, orderByChild, orderByKey, startAt, endAt, equalTo, onValue, get, push, set, update, remove, serverTimestamp } from 'https://www.gstatic.com/firebasejs/10.12.0/firebase-database.js';
 
 // ===== Firebase 設定 =====
 // 這段是公開識別碼，不是密碼；真正擋住別人的是 Firebase Security Rules。
@@ -513,7 +519,7 @@ const firebaseConfig = {
   appId: '1:833479142427:web:1d2bb46bbb4e5093065cbe',
 };
 
-const APP_VERSION = '1.8.0';
+const APP_VERSION = '1.9.0';
 const TZ = 'Asia/Taipei';
 
 const CATEGORIES = [
@@ -530,6 +536,7 @@ const CATEGORIES = [
   { id: '保險', emoji: '🛡️', color: '#8edbb4' },
   { id: '利息', emoji: '💸', color: '#e6b0f0' },
   { id: '孝親費', emoji: '🧧', color: '#f7a5a5' }, // 給爸媽的錢（2026/12/08 新增；不算固定支出）
+  { id: '福委墊款', emoji: '🧾', color: '#9fd3e0', advance: true }, // 幫部門先墊、之後請款（1.9.0）：不算個人消費，自動分類不會用到
   { id: '特殊', emoji: '⚡', color: '#b8c2d0' }, // 修車這種不常發生的大筆錢：只標示，不算進預算（第 4 階段）
   { id: '其他', emoji: '📦', color: '#d9dfe7' },
 ];
@@ -645,6 +652,8 @@ const state = {
   stmtUnsub: null,
   mealPrefs: null, // /users/{uid}/mealPrefs（三餐提醒哪幾餐要問；沒設定 → 全開）
   mealPrefsUnsub: null,
+  advances: null, // 所有月份的福委墊款（首頁「待請款」不分月份）；還沒讀到是 null
+  advUnsub: null,
 };
 let auth, db, chart;
 let chartEmpty = true;
@@ -701,6 +710,7 @@ function start() {
     stopRecurring();
     stopBudgets();
     stopStatements();
+    stopAdvances();
     stopMealPrefs();
     closeOverlay('#ov-meal');
     state.loaded = false;
@@ -746,6 +756,7 @@ function denyAccess() {
   stopRecurring();
   stopBudgets();
   stopStatements();
+  stopAdvances();
   stopMealPrefs();
   signOut(auth);
 }
@@ -788,6 +799,7 @@ function listenMonth() {
       if (!state.recUnsub) listenRecurring();
       if (!state.budUnsub) listenBudgets();
       if (!state.stmtUnsub) listenStatements();
+      if (!state.advUnsub) listenAdvances();
       if (!state.mealPrefsUnsub) listenMealPrefs();
       setTimeout(checkMeals, 600); // 畫面先出來再問
     }
@@ -817,6 +829,7 @@ function normalize(id, t) {
     createdAt: Number(t.createdAt) || 0,
     cardName: String(t.cardName || ''),
     emailMerchant: String(t.emailMerchant || ''),
+    reimbursed: !!t.reimbursed,
   };
 }
 
@@ -1033,6 +1046,26 @@ function listenStatements() {
   }, (err) => console.error('Statements read error:', err));
 }
 
+// 福委墊款（1.9.0）：用分類查所有月份的，這樣上個月墊、還沒請款的也看得到
+function listenAdvances() {
+  stopAdvances();
+  const q = query(txnsRef(), orderByChild('category'), equalTo(SpendBudget.ADVANCE_CAT));
+  state.advUnsub = onValue(q, (snap) => {
+    const list = [];
+    snap.forEach((child) => { list.push(normalize(child.key, child.val())); });
+    state.advances = list;
+    renderBudget();
+  }, (err) => console.error('Advances read error:', err));
+}
+
+function stopAdvances() {
+  if (state.advUnsub) {
+    state.advUnsub();
+    state.advUnsub = null;
+  }
+  state.advances = null;
+}
+
 function stopStatements() {
   if (state.stmtUnsub) {
     state.stmtUnsub();
@@ -1194,8 +1227,8 @@ function csvCell(v) {
 async function exportCsv() {
   const items = [...state.txns].sort((a, b) => a.date.localeCompare(b.date));
   if (!items.length) { toast('這個月沒有交易可以匯出'); return; }
-  const header = ['日期', '時間', '店名', '原始店名', '分類', '金額', '付款方式', '來源', '商店類型', '交易類型', '備註'];
-  const rows = items.map((t) => [t.date.slice(0, 10), t.date.slice(11, 16), t.merchant, t.merchantRaw, t.category, t.amount, cardText(t), srcOf(t.source).label, t.storeType, t.txnType, t.note]);
+  const header = ['日期', '時間', '店名', '原始店名', '分類', '金額', '付款方式', '來源', '商店類型', '交易類型', '備註', '已請款'];
+  const rows = items.map((t) => [t.date.slice(0, 10), t.date.slice(11, 16), t.merchant, t.merchantRaw, t.category, t.amount, cardText(t), srcOf(t.source).label, t.storeType, t.txnType, t.note, SpendBudget.isAdvance(t) ? (t.reimbursed ? '是' : '否') : '']);
   const csv = '\uFEFF' + [header, ...rows].map((r) => r.map(csvCell).join(',')).join('\r\n') + '\r\n';
   const name = `spend-log-${state.ym}.csv`;
   const file = new File([csv], name, { type: 'text/csv' });
@@ -1231,12 +1264,13 @@ function render() {
 }
 
 function renderHome() {
-  const total = state.txns.reduce((s, t) => s + t.amount, 0);
+  const mine = SpendBudget.personal(state.txns); // 福委墊款不是個人消費：總額、圓餅圖、分類列表都不算
+  const total = mine.reduce((s, t) => s + t.amount, 0);
   $('#h-total').textContent = money(total);
-  $('#h-count').textContent = `${state.txns.length} 筆`;
+  $('#h-count').textContent = `${mine.length} 筆`;
 
   const by = new Map();
-  for (const t of state.txns) {
+  for (const t of mine) {
     const c = catOf(t.category).id;
     by.set(c, (by.get(c) || 0) + t.amount);
   }
@@ -1265,7 +1299,10 @@ function renderBudget() {
   // 玉山帳單提醒：只在看這個月時出現；匯入紀錄還沒讀到（stmts 是 null）就先不顯示，免得閃一下
   const rem = typeof SpendBudget !== 'undefined' && state.stmts && state.ym === ymOf(today)
     ? SpendBudget.statementReminder(today, state.stmts) : null;
-  if ((!state.txns.length && !rem) || typeof SpendBudget === 'undefined') { box.innerHTML = ''; box.hidden = true; return; }
+  if (typeof SpendBudget === 'undefined') { box.innerHTML = ''; box.hidden = true; return; }
+  const adv = SpendBudget.advanceSummary(state.advances, state.txns, state.ym);
+  const hasAdv = adv.pending.items.length || adv.done.items.length;
+  if (!state.txns.length && !rem && !hasAdv) { box.innerHTML = ''; box.hidden = true; return; }
   const m = SpendBudget.summarizeMonth(state.txns, state.ym, today, state.budgets);
   const parts = [];
   if (rem) {
@@ -1310,8 +1347,27 @@ function renderBudget() {
       </button></li>`).join('')}</ul>
     </div>`);
   }
+  if (hasAdv) {
+    const advItem = (t) => `<li><button type="button" data-id="${esc(t.id)}">
+        <span>${esc(advDayLabel(t.date))} ${esc(displayName(t))} <small>${esc(cardText(t))}</small></span>
+        <span class="amt num">${money(t.amount)}</span>
+      </button></li>`;
+    parts.push(`<div class="bud-block bud-adv">
+      <div class="bud-head"><span>🧾 福委墊款</span><small>不算個人消費</small></div>
+      <div class="adv-sum${adv.pending.items.length ? ' due' : ''}">待請款 ${adv.pending.items.length} 筆 <span class="num">${money(adv.pending.total)}</span></div>
+      ${adv.pending.items.length ? `<ul class="sp-list">${adv.pending.items.map(advItem).join('')}</ul>` : ''}
+      ${adv.done.items.length ? `<details class="adv-done"><summary>這個月已請款 ${adv.done.items.length} 筆 <span class="num">${money(adv.done.total)}</span></summary>
+        <ul class="sp-list">${adv.done.items.map(advItem).join('')}</ul></details>` : ''}
+      ${adv.pending.items.length ? '<div class="note">拿到錢後：點那一筆，打開「已請款」再儲存</div>' : ''}
+    </div>`);
+  }
   box.innerHTML = parts.join('');
   box.hidden = !parts.length;
+}
+
+/** 福委待請款可能是別的月份：不是這個月的就把月份也寫出來 */
+function advDayLabel(date) {
+  return String(date).slice(0, 7) === state.ym ? dayLabel(date) : `${Number(date.slice(5, 7))}/${Number(date.slice(8, 10))}`;
 }
 
 function budgetItemHTML(b) {
@@ -1413,7 +1469,7 @@ function renderList() {
     else groups.push({ day, items: [t] });
   }
   $('#txn-list').innerHTML = groups.map((g) => {
-    const sum = g.items.reduce((s, t) => s + t.amount, 0);
+    const sum = SpendBudget.personal(g.items).reduce((s, t) => s + t.amount, 0); // 福委墊款不算進當天合計
     return `<section class="day">
       <div class="day-head"><span>${esc(dayLabel(g.day))}</span><span class="num">${money(sum)}</span></div>
       <div class="card">${g.items.map(txnRow).join('')}</div>
@@ -1426,7 +1482,7 @@ function txnRow(t) {
   const s = srcOf(t.source);
   return `<button class="txn" data-id="${esc(t.id)}">
     <span class="cat-ico" style="background:linear-gradient(135deg,${c.color}66,${c.color}2b)">${c.emoji}</span>
-    <div><div class="title">${esc(displayName(t))}</div><div class="sub">${needsReconcile(t) ? '<span class="tag">待對帳</span>' : ''}${esc(t.category)}・${esc(cardText(t))}・${esc(t.date.slice(11, 16))}</div></div>
+    <div><div class="title">${esc(displayName(t))}</div><div class="sub">${needsReconcile(t) ? '<span class="tag">待對帳</span>' : ''}${SpendBudget.isAdvance(t) ? `<span class="tag adv">福委・${t.reimbursed ? '已請款' : '待請款'}</span>` : ''}${esc(t.category)}・${esc(cardText(t))}・${esc(t.date.slice(11, 16))}</div></div>
     <div class="amt num${t.amount < 0 ? ' refund' : ''}">${money(t.amount)}<small role="img" aria-label="${esc(s.label)}" title="${esc(s.label)}">${s.icon}</small></div>
   </button>`;
 }
@@ -1586,7 +1642,7 @@ $('#add-save').addEventListener('click', () => {
 let editing = null;
 
 function openEdit(id) {
-  const t = state.txns.find((x) => x.id === id);
+  const t = state.txns.find((x) => x.id === id) || (state.advances || []).find((x) => x.id === id); // 待請款可能是別的月份
   if (!t) return;
   editing = { ...t, newCat: catOf(t.category).id, newCard: t.card || 'cash' };
   const manual = EDITABLE_SOURCES.includes(t.source);
@@ -1611,17 +1667,25 @@ function openEdit(id) {
   $('#edit-reconcile').hidden = !needsReconcile(t);
   $('#edit-cats').innerHTML = catGridHTML(editing.newCat);
   $('#edit-note').value = t.note;
+  $('#edit-reimb').checked = !!t.reimbursed;
   const ruleKw = ruleKeywordFor(t);
+  editing.ruleKw = ruleKw;
   $('#edit-rule').checked = false;
-  $('#edit-rule-wrap').hidden = !ruleKw;
   $('#edit-rule-name').textContent = ruleKw;
+  syncReimb();
   openOverlay('#ov-edit');
 }
 
 $('#edit-cats').addEventListener('click', (e) => {
   const c = e.target.closest('[data-cat]')?.dataset.cat;
-  if (c && editing) { editing.newCat = c; $('#edit-cats').innerHTML = catGridHTML(c); }
+  if (c && editing) { editing.newCat = c; $('#edit-cats').innerHTML = catGridHTML(c); syncReimb(); }
 });
+/** 「已請款」只有分類是福委墊款時才出現 */
+function syncReimb() {
+  const adv = !!editing && editing.newCat === SpendBudget.ADVANCE_CAT;
+  $('#edit-reimb-wrap').hidden = !adv;
+  $('#edit-rule-wrap').hidden = adv || !editing?.ruleKw; // 福委墊款每次自己判斷，不做「以後這家店都歸這類」
+}
 $('#edit-cards').addEventListener('click', (e) => {
   const c = e.target.closest('[data-card]')?.dataset.card;
   if (c && editing) { editing.newCard = c; $('#edit-cards').innerHTML = cardSegHTML(c); }
@@ -1632,6 +1696,8 @@ $('#edit-save').addEventListener('click', () => {
     merchant: $('#edit-merchant').value.trim().slice(0, 60),
     category: editing.newCat,
     note: $('#edit-note').value.trim().slice(0, 100),
+    // 不是福委墊款就把欄位拿掉（null = Firebase 刪除這個欄位）
+    reimbursed: editing.newCat === SpendBudget.ADVANCE_CAT && $('#edit-reimb').checked ? true : null,
   };
   if (EDITABLE_SOURCES.includes(editing.source)) {
     const amount = Math.round(Number($('#edit-amount').value));
@@ -1643,11 +1709,12 @@ $('#edit-save').addEventListener('click', () => {
   update(txnRef(editing.id), patch).catch((err) => toast('更新失敗：' + (err.code || err.message)));
 
   let msg = '已更新';
-  const ruleKw = $('#edit-rule').checked ? ruleKeywordFor(editing) : '';
+  // 福委墊款每次都要自己判斷，不做「以後這家店都歸這類」
+  const ruleKw = $('#edit-rule').checked && patch.category !== SpendBudget.ADVANCE_CAT ? ruleKeywordFor(editing) : '';
   if (ruleKw) {
     upsertRule(ruleKw, patch.category);
     const kw = ruleKw.toLowerCase();
-    const others = state.txns.filter((x) => x.id !== editing.id && x.merchantRaw.toLowerCase().includes(kw) && x.category !== patch.category);
+    const others = state.txns.filter((x) => x.id !== editing.id && x.merchantRaw.toLowerCase().includes(kw) && x.category !== patch.category && !SpendBudget.isAdvance(x)); // 福委墊款不跟著改
     if (others.length) {
       update(txnsRef(), Object.fromEntries(others.map((x) => [`${x.id}/category`, patch.category])))
         .catch((err) => toast('同店交易更新失敗：' + (err.code || err.message)));
@@ -1730,7 +1797,7 @@ document.addEventListener('click', (e) => {
 });
 $('#ov-edit').addEventListener('click', (e) => { if (e.target === e.currentTarget) closeOverlay('#ov-edit'); });
 
-$('#rule-cat').innerHTML = CATEGORIES.map((c) => `<option value="${esc(c.id)}">${c.emoji} ${esc(c.id)}</option>`).join('');
+$('#rule-cat').innerHTML = CATEGORIES.filter((c) => !c.advance).map((c) => `<option value="${esc(c.id)}">${c.emoji} ${esc(c.id)}</option>`).join('');
 $('#rule-form').addEventListener('submit', (e) => {
   e.preventDefault();
   const kw = $('#rule-keyword').value.trim();
@@ -1751,7 +1818,7 @@ $('#rule-list').addEventListener('click', async (e) => {
 });
 $('#rec-day').innerHTML = ['end', ...Array.from({ length: 28 }, (_, i) => String(i + 1))]
   .map((d) => `<option value="${d}">${d === 'end' ? '每月月底' : `每月 ${d} 號`}</option>`).join('');
-$('#rec-cat').innerHTML = CATEGORIES.map((c) => `<option value="${esc(c.id)}">${c.emoji} ${esc(c.id)}</option>`).join('');
+$('#rec-cat').innerHTML = CATEGORIES.filter((c) => !c.advance).map((c) => `<option value="${esc(c.id)}">${c.emoji} ${esc(c.id)}</option>`).join('');
 $('#rec-card').innerHTML = CARDS.map((c) => `<option value="${esc(c.id)}">${esc(c.label)}</option>`).join('');
 resetRecForm();
 $('#rec-form').addEventListener('submit', (e) => {

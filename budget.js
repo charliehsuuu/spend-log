@@ -18,6 +18,10 @@
   ];
   const FIXED_CATS = ['房貸', '保險', '利息']; // 分期、數位／訂閱不算固定支出（2026/12/02 Charlie）
   const SPECIAL_CAT = '特殊';
+  // 福委墊款（1.9.0，2026/12/13 Charlie）：幫部門先墊、之後請款的錢，不是個人消費 → 總額、圓餅圖、預算、固定支出都不算
+  const ADVANCE_CAT = '福委墊款';
+  const isAdvance = (t) => !!t && t.category === ADVANCE_CAT;
+  const personal = (list) => (list || []).filter((t) => !isAdvance(t));
   const NEAR_RATIO = 0.8; // 用掉八成 →「快用完」
   const PACE_MIN_DAYS = 5; // 月初資料太少，前 5 天不判斷「花太快」
   const MAX_BUDGET = 1000000;
@@ -94,7 +98,7 @@
    * @param {Object=} saved Firebase /users/{uid}/budgets
    */
   function summarizeMonth(txns, ym, today, saved) {
-    const list = (txns || []).filter((t) => t && String(t.date).slice(0, 7) === ym);
+    const list = personal(txns).filter((t) => t && String(t.date).slice(0, 7) === ym);
     const total = sum(list);
     const budgets = resolveBudgets(saved).filter((b) => b.on).map((b) => {
       const mine = list.filter((t) => b.cats.includes(t.category));
@@ -117,6 +121,31 @@
       fixed: { items: fixedItems, total: fixedTotal, share: total > 0 ? fixedTotal / total : 0 },
       special: { items: special, total: sum(special) },
     };
+  }
+
+  /**
+   * 首頁「福委墊款」那一塊。
+   * @param {Object[]} allAdvances  所有月份的福委墊款（Firebase 用 category 查出來的）；還沒讀到可以給 null
+   * @param {Object[]} monthTxns    看的這個月的交易
+   * @param {string} ym             'YYYY-MM'
+   * @return {{pending: {items, total}, done: {items, total}}}
+   *   pending：還沒請款的，不分月份（上個月墊的沒拿回來也要一直看到）
+   *   done：這個月墊、已經請款的
+   */
+  function advanceSummary(allAdvances, monthTxns, ym) {
+    const byDate = (a, b) => String(a.date).localeCompare(String(b.date));
+    // 兩個來源可能有同一筆（這個月的），用 id 去重；這個月的資料比較新，優先
+    const map = new Map();
+    for (const t of allAdvances || []) if (isAdvance(t)) map.set(t.id, t);
+    for (const t of monthTxns || []) if (isAdvance(t)) map.set(t.id, t);
+    const all = [...map.values()];
+    // 這個月的交易裡已經不是福委墊款的（剛改掉分類），不要從舊的查詢結果殘留
+    const monthIds = new Set((monthTxns || []).map((t) => t.id));
+    const monthAdv = new Set((monthTxns || []).filter(isAdvance).map((t) => t.id));
+    const live = all.filter((t) => !monthIds.has(t.id) || monthAdv.has(t.id));
+    const pending = live.filter((t) => !t.reimbursed).sort(byDate);
+    const done = live.filter((t) => t.reimbursed && String(t.date).slice(0, 7) === ym).sort(byDate);
+    return { pending: { items: pending, total: sum(pending) }, done: { items: done, total: sum(done) } };
   }
 
   /** 'YYYY-MM' 的上一個月 */
@@ -142,5 +171,5 @@
     return done ? null : { bank: 'esun', ym, month: Number(ym.slice(5, 7)), key };
   }
 
-  root.SpendBudget = { BUDGET_ITEMS, FIXED_CATS, SPECIAL_CAT, NEAR_RATIO, PACE_MIN_DAYS, MAX_BUDGET, STATEMENT_DAY, daysInMonth, resolveBudgets, budgetStatus, statusText, summarizeMonth, prevMonth, statementReminder };
+  root.SpendBudget = { BUDGET_ITEMS, FIXED_CATS, SPECIAL_CAT, ADVANCE_CAT, isAdvance, personal, advanceSummary, NEAR_RATIO, PACE_MIN_DAYS, MAX_BUDGET, STATEMENT_DAY, daysInMonth, resolveBudgets, budgetStatus, statusText, summarizeMonth, prevMonth, statementReminder };
 })(typeof window !== 'undefined' ? window : globalThis);
