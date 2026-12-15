@@ -22,6 +22,12 @@ function importFromGmail() {
     } catch (err) {
       console.error(JSON.stringify({ event: 'orders_error', reason: String((err && err.message) || err).slice(0, 300) }));
     }
+    // 第二階段：發票上有公司統編 → 自動改成福委墊款（Invoices.gs；要在刷卡、訂單之後）
+    try {
+      importInvoices_({ dryRun: false });
+    } catch (err) {
+      console.error(JSON.stringify({ event: 'invoices_error', reason: String((err && err.message) || err).slice(0, 300) }));
+    }
     return result;
   } finally {
     lock.releaseLock();

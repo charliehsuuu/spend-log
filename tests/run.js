@@ -7,7 +7,7 @@ const vm = require('vm');
 const assert = require('assert');
 
 const ctx = vm.createContext({ console });
-for (const f of ['Parser.gs', 'SenderCheck.gs', 'Classify.gs', 'ApplePay.gs', 'Merge.gs', 'Recurring.gs', 'Statement.gs', 'Orders.gs']) {
+for (const f of ['Parser.gs', 'SenderCheck.gs', 'Classify.gs', 'ApplePay.gs', 'Merge.gs', 'Recurring.gs', 'Statement.gs', 'Orders.gs', 'Invoices.gs']) {
   vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'apps-script', f), 'utf8'), ctx, { filename: f });
 }
 // App 的花費提醒計算（第 4 階段）
@@ -699,6 +699,40 @@ test('請你確認：其他不問；Apple Pay／v10 後用＋記的中信卡超�
     ctxn('cash', '2026-12-13T10:00', { source: 'manual', card: 'cash', createdAt: v10 }), // 現金不會有通知信
   ];
   assert.deepStrictEqual(plain(CF.questions(list, {}, now)).map((x) => [x.kind, x.txn.id]), [['reconcile', 'ap'], ['reconcile', 'mn']]);
+});
+
+// ---------- 第二階段：電子發票統編（Invoices.gs）----------
+console.log('\n電子發票（Invoices.gs）');
+// 結構照真實 momo 發票信；統編、號碼是假的
+const invHtml = (buyer) => `<html><body><table><tr><td>GS-00000000</td></tr><tr><td>2026-12-12 23:59:59</td><td>格式:25</td></tr>
+  <tr><td>隨機碼：0000</td><td>總計：2,396</td></tr><tr><td>賣方：11111111</td>${buyer}</tr></table>
+  <table><tr><td>訂單號碼：26121299990000<br>發票號碼：GS00000000</td></tr>
+  <tr><td>銷售額總計：</td><td>$2,282</td></tr><tr><td>總計：</td><td>$2,396</td></tr></table></body></html>`;
+const TAX = '12345678';
+test('momo 發票：有打統編、沒打統編、買方格式變了', () => {
+  const r = plain(ctx.parseMomoInvoice(invHtml(`<td>買方:${TAX}</td>`)));
+  assert.deepStrictEqual(r, { ok: true, reason: '', date: '2026-12-12T23:59', total: 2396, buyer: TAX, orderNo: '26121299990000' });
+  const none = plain(ctx.parseMomoInvoice(invHtml('')));
+  assert.deepStrictEqual([none.ok, none.buyer], [true, '']);
+  assert.strictEqual(ctx.parseMomoInvoice(invHtml('<td>買方：某某公司</td>')).ok, false); // 不能當成沒打統編
+});
+test('發票配刷卡：訂單時間優先；沒有訂單就看金額，兩筆一樣不猜', () => {
+  const inv = { date: '2026-12-12T23:59', total: 2396, buyer: TAX, orderNo: '1' };
+  const m = (id, date, amount, extra) => Object.assign({ id, date, amount, merchant: '富邦ｍｏｍｏ－ＥＣ', category: '其他' }, extra || {});
+  const a = m('a', '2026-12-12T23:05', 2396);
+  const b = m('b', '2026-12-11T10:00', 2396);
+  assert.strictEqual(ctx.findInvoiceTxn(inv, '2026-12-12T23:05', [b, a], 'momo').id, 'a');
+  assert.strictEqual(ctx.findInvoiceTxn(inv, '', [a], 'momo').id, 'a');
+  assert.strictEqual(ctx.findInvoiceTxn(inv, '', [a, b], 'momo'), null);
+  assert.strictEqual(ctx.findInvoiceTxn(inv, '2026-12-12T23:05', [m('x', '2026-12-12T23:05', 2396, { merchant: '全聯' })], 'momo'), null);
+  assert.strictEqual(ctx.findInvoiceTxn(inv, '2026-12-12T23:05', [m('x', '2026-12-12T23:05', 100)], 'momo'), null);
+  assert.strictEqual(ctx.findInvoiceTxn(inv, '2026-12-12T23:05', [], 'momo'), null); // 中信信還沒到 → 下一輪再找
+});
+test('公司統編 → 福委墊款；沒統編、別家統編 → 分類不動、不再問', () => {
+  assert.deepStrictEqual(plain(ctx.invoicePatch({ buyer: TAX }, {}, TAX)), { category: B.ADVANCE_CAT, confirmed: true });
+  assert.deepStrictEqual(plain(ctx.invoicePatch({ buyer: '' }, {}, TAX)), { confirmed: true });
+  assert.deepStrictEqual(plain(ctx.invoicePatch({ buyer: '87654321' }, {}, TAX)), { confirmed: true });
+  assert.deepStrictEqual(plain(ctx.invoicePatch({ buyer: '' }, {}, '')), { confirmed: true });
 });
 
 console.log(`\n${passed} 通過，${failed} 失敗`);
