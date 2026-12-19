@@ -73,12 +73,13 @@
 
   const looksDept = (o) => !!o && (o.items || []).some((it) => Number(it && it.qty) >= DEPT_QTY);
 
-  /** 對不上帳：Apple Pay、或 v10 之後用＋記的中信卡，超過 2 天還沒合併 */
+  /** 對不上帳：Apple Pay、中信刷卡通知、或 v10 之後用＋記的中信卡，超過 2 天還沒跟中信通知信合併 */
   function needsReconcile(t, now) {
     if (!t || t.merged) return false;
     const old = minutesOf(t.date) < minutesOf(now) - RECONCILE_MIN;
     if (!old) return false;
-    if (t.source === 'applepay') return true;
+    if (t.source === 'applepay') return t.card === 'unknown' || CTBC_CARDS.includes(String(t.card)); // 有隔天通知信的只有中信卡
+    if (t.source === 'push') return t.card === 'ctbc'; // v14：中信刷卡通知記的，隔天通知信該補上
     return t.source === 'manual' && CTBC_CARDS.includes(String(t.card)) && Number(t.createdAt) >= MANUAL_MERGE_SINCE;
   }
 

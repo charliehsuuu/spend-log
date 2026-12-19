@@ -84,6 +84,12 @@ function parseStatementPayload(body) {
  */
 const STATEMENT_MATCH_DAYS = [1, 3];
 
+/** 帳單的卡跟既有交易的卡是不是同一張；v14：中信刷卡通知記的（卡 'ctbc'，還沒等到通知信）兩張中信卡都算 */
+function statementCardMatch_(txnCard, rowCard) {
+  if (String(txnCard) === String(rowCard)) return true;
+  return txnCard === 'ctbc' && STATEMENT_BANKS.ctbc.cards.indexOf(String(rowCard)) >= 0;
+}
+
 /**
  * 帳單的每一筆，找 App 裡是不是已經有同一筆消費（通知信、Apple Pay、手動記的）：
  * 同一張卡、同金額，日期差見 STATEMENT_MATCH_DAYS；每筆既有交易只配一次，日期最接近的優先。
@@ -103,7 +109,7 @@ function matchStatementRows(rows, existing, claimed) {
       let best = null;
       let bestDiff = Infinity;
       pool.forEach((t) => {
-        if (used[t.id] || t.card !== o.row.card || Math.round(Number(t.amount)) !== o.row.amount) return;
+        if (used[t.id] || !statementCardMatch_(t.card, o.row.card) || Math.round(Number(t.amount)) !== o.row.amount) return;
         const diff = Math.abs(dayNum_(String(t.date).slice(0, 10)) - dayNum_(o.row.date));
         if (diff <= maxDiff && diff < bestDiff) {
           best = t;

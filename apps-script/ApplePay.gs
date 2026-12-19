@@ -48,6 +48,7 @@ function cardFromName(name) {
   const n = String(name || '').toUpperCase();
   if (/0564/.test(n) || /LINE\s*PAY/.test(n)) return '0564';
   if (/3638/.test(n) || /中油/.test(n)) return '3638';
+  if (/3040/.test(n) || /國泰|CATHAY|CUBE/.test(n)) return '3040'; // v14：國泰世華卡【待確認】Wallet 卡名
   return 'unknown';
 }
 

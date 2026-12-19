@@ -8,6 +8,7 @@
  * - log 只記事件和原因，不記 token、店名、金額。
  * - body.action === 'orders'／'invoices'：讀網購訂單信（Orders.gs）、電子發票信（Invoices.gs），Claude 在 Mac 上試跑用；回 JSON，不含品項名稱。
  * - body.action === 'statement'：信用卡帳單匯入（Statement.gs，SPEC 第 4.2 節），由 Claude 在 Mac 上送，一樣要 token。
+ * - body.action === 'bank_push'／'esun_push'（或欄位裡有銀行通知的樣子）：刷卡通知記帳（BankPush.gs、EsunPush.gs）。
  */
 function doPost(e) {
   let body;
@@ -26,7 +27,9 @@ function doPost(e) {
   if (body.action === 'statement') return handleStatement_(body);
   if (body.action === 'orders') return handleImport_(body, importOrders_);
   if (body.action === 'invoices') return handleImport_(body, importInvoices_);
-  if (body.action === 'esun_push' || (!body.action && looksLikeEsunPush(body))) return handleEsunPush_(body);
+  if (body.action === 'bank_push' || body.action === 'esun_push' || (!body.action && looksLikeBankPush(body))) {
+    return body.action === 'esun_push' || pushKind(bankPushText_(body)) === 'esun' ? handleEsunPush_(body) : handleBankPush_(body);
+  }
 
   const parsed = parseApplePayPayload(body, taipeiNow_());
   if (!parsed.ok) {
@@ -45,7 +48,7 @@ function doPost(e) {
   try {
     const r = saveApplePayTxn_(parsed);
     console.log(JSON.stringify({ event: 'applepay_saved', result: r.result, card: parsed.txn.card }));
-    const message = r.result === 'merged' ? '已記帳（已和銀行通知合併）' : r.result === 'duplicate' ? '已記帳（之前已收到）' : '已記帳';
+    const message = r.result === 'merged' ? '已記帳（已和銀行通知合併）' : r.result === 'push' ? '已記帳（已和刷卡通知合併）' : r.result === 'duplicate' ? '已記帳（之前已收到）' : '已記帳';
     return textReply_(message);
   } catch (err) {
     console.error(JSON.stringify({ event: 'applepay_error', reason: String((err && err.message) || err).slice(0, 300) }));
@@ -59,8 +62,9 @@ function doPost(e) {
  * 寫入一筆 Apple Pay 交易。
  * - 同一個 txnId 已存在（或已併進 Email 筆）→ duplicate，不重複寫
  * - 少見的反方向：信件已先入帳 → 併進那筆 Email 交易（SPEC 第 6 節）
+ * - v14：刷卡通知已經先記了（同卡、同金額、10 分鐘內）→ 那筆改成 Apple Pay 的店名、卡別
  * - 否則新增
- * @return {{result: 'created' | 'merged' | 'duplicate'}}
+ * @return {{result: 'created' | 'merged' | 'push' | 'duplicate'}}
  */
 function saveApplePayTxn_(parsed) {
   const { uid } = getSettings_();
@@ -80,6 +84,16 @@ function saveApplePayTxn_(parsed) {
     updates[`meta/mergedApplePay/${txnId}`] = email.id;
     fbPatch_(`users/${uid}`, updates); // 一次寫入，不會只寫一半
     return { result: 'merged' };
+  }
+  const push = findPushForApplePay(txn, candidates);
+  if (push) {
+    const c = classifyTxn(txn.merchant, '', userRules);
+    const patch = mergePatchPushToApplePay(push, txn, c.category);
+    const updates = {};
+    Object.keys(patch).forEach((k) => { updates[`txns/${push.id}/${k}`] = patch[k]; });
+    updates[`meta/mergedApplePay/${txnId}`] = push.id;
+    fbPatch_(`users/${uid}`, updates);
+    return { result: 'push' };
   }
   const c = classifyTxn(txn.merchant, '', userRules);
   fbPut_(`users/${uid}/txns/${txnId}`, Object.assign({}, txn, { category: c.category, createdAt: { '.sv': 'timestamp' } }));
@@ -144,6 +158,73 @@ function saveEsunPushTxn_(parsed) {
     return { result: 'manual' };
   }
   fbPut_(`users/${uid}/txns/${txnId}`, Object.assign({}, txn, { createdAt: { '.sv': 'timestamp' } }));
+  return { result: 'created' };
+}
+
+/**
+ * 中信、國泰刷卡通知記帳（BankPush.gs，Apps Script v14）：iPhone 捷徑「收到中國信託／國泰世華的通知時」送來通知內文。
+ * 回一句純文字，捷徑直接顯示：成功以「已記帳」開頭，失敗以「記帳失敗：」開頭，不是刷卡通知回「略過：」。
+ * log 只記事件、原因、文字長相（數字換成 9、店名拿掉），不記金額、店名。
+ */
+function handleBankPush_(body) {
+  const parsed = parseBankPush(body, taipeiNow_());
+  if (!parsed.ok) {
+    if (parsed.skip) {
+      console.log(JSON.stringify({ event: 'bankpush_skip', shape: parsed.shape }));
+      return textReply_('略過：不是刷卡通知');
+    }
+    console.warn(JSON.stringify({ event: 'bankpush_invalid', reason: parsed.reason, shape: parsed.shape }));
+    return textReply_('記帳失敗：' + parsed.reason);
+  }
+  const { txn, kind } = parsed;
+  const label = kind === 'ctbc' ? '中信卡' : `國泰 ${txn.card}${txn.merchant ? ' ' + txn.merchant : ''}`;
+  if (body.dryRun === true) {
+    return textReply_(`試跑成功（沒有寫入）：${label} ${txn.amount} 元、${txn.date.replace('T', ' ')}`);
+  }
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(25 * 1000)) {
+    console.warn(JSON.stringify({ event: 'bankpush_busy', kind }));
+    return textReply_('記帳失敗：系統忙碌，請晚點再試');
+  }
+  try {
+    const r = saveBankPushTxn_(parsed);
+    console.log(JSON.stringify({ event: 'bankpush_saved', kind, result: r.result }));
+    const message = r.result === 'duplicate' ? '已記帳（之前已收到）'
+      : r.result === 'applepay' ? '已記帳（Apple Pay 已經記了，沒有重複）'
+      : r.result === 'email' ? '已記帳（銀行通知信已經記了，沒有重複）'
+      : r.result === 'manual' ? '已記帳（之前用＋記過，沒有重複記）'
+      : `已記帳：${label} ${txn.amount} 元`;
+    return textReply_(message);
+  } catch (err) {
+    console.error(JSON.stringify({ event: 'bankpush_error', kind, reason: String((err && err.message) || err).slice(0, 300) }));
+    return textReply_('記帳失敗：寫入錯誤');
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/**
+ * 寫入一筆刷卡通知交易（decideBankPush 決定新增、或已經有同一筆）。
+ * 已經有的那筆不動，只記在 meta/pushMatched（通知 id → 那筆的 id），重送時不會再新增。
+ * @return {{result: 'created' | 'duplicate' | 'applepay' | 'email' | 'manual'}}
+ */
+function saveBankPushTxn_(parsed) {
+  const { uid } = getSettings_();
+  const { txnId, txn } = parsed;
+  if (fbExists_(`users/${uid}/txns/${txnId}`) || fbExists_(`users/${uid}/meta/pushMatched/${txnId}`)) {
+    return { result: 'duplicate' };
+  }
+  const candidates = fbTxnsBetween_(uid, shiftMinutes(txn.date, -PUSH_MANUAL_MIN), shiftMinutes(txn.date, PUSH_MANUAL_MIN));
+  const matched = fbGet_(`users/${uid}/meta/pushMatched`) || {};
+  const used = {};
+  Object.keys(matched).forEach((k) => { used[matched[k]] = true; });
+  const d = decideBankPush(txn, candidates, used);
+  if (d.result !== 'create') {
+    fbPut_(`users/${uid}/meta/pushMatched/${txnId}`, d.id);
+    return { result: d.result };
+  }
+  const category = txn.merchant ? classifyTxn(txn.merchant, '', loadUserRules_(uid)).category : '其他';
+  fbPut_(`users/${uid}/txns/${txnId}`, Object.assign({}, txn, { category, createdAt: { '.sv': 'timestamp' } }));
   return { result: 'created' };
 }
 

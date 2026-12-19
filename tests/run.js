@@ -7,7 +7,7 @@ const vm = require('vm');
 const assert = require('assert');
 
 const ctx = vm.createContext({ console });
-for (const f of ['Parser.gs', 'SenderCheck.gs', 'Classify.gs', 'ApplePay.gs', 'Merge.gs', 'Recurring.gs', 'Statement.gs', 'Orders.gs', 'Invoices.gs', 'EsunPush.gs']) {
+for (const f of ['Parser.gs', 'SenderCheck.gs', 'Classify.gs', 'ApplePay.gs', 'Merge.gs', 'Recurring.gs', 'Statement.gs', 'Orders.gs', 'Invoices.gs', 'EsunPush.gs', 'BankPush.gs']) {
   vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'apps-script', f), 'utf8'), ctx, { filename: f });
 }
 // App 的花費提醒計算（第 4 階段）
@@ -806,6 +806,126 @@ test('帳單匯入會配到推播記的那筆（同卡、同金額、日期差 1
   const txn = Object.assign({ id: 'p_202612191208_212' }, ctx.parseEsunPush({ text: '信用卡消費 212元通知' }, PUSH_NOW).txn);
   const out = plain(ctx.matchStatementRows([{ id: 's1', date: '2026-12-20', amount: 212, card: 'esun', merchant: '某某餐廳' }], [txn], {}));
   assert.strictEqual(out[0].match, 'p_202612191208_212');
+});
+
+// ---------- v14：中信、國泰刷卡通知記帳（BankPush.gs）----------
+console.log('\n中信、國泰刷卡通知（BankPush.gs）');
+const BP_NOW = '2026-12-19T19:50';
+const ctbcText = (d, amt, tail) => `【刷卡通知】您於 ${d} 中信卡消費$${amt}元 ${tail || '(正卡)'}`;
+test('中信：刷卡時間用通知裡寫的、卡先記 ctbc、沒有店名', () => {
+  const r = plain(ctx.parseBankPush({ action: 'bank_push', text: ctbcText('2026/12/19 18:43', '510') }, BP_NOW));
+  assert.strictEqual(r.ok, true, r.reason);
+  assert.strictEqual(r.kind, 'ctbc');
+  assert.strictEqual(r.txnId, 'p_202612191843_510_ctbc');
+  assert.deepStrictEqual([r.txn.date, r.txn.amount, r.txn.card, r.txn.source, r.txn.merchant, r.txn.note, r.txn.category], ['2026-12-19T18:43', 510, 'ctbc', 'push', '', '', '其他']);
+});
+test('中信：附卡記在備註；千分位；全形括號', () => {
+  const r = plain(ctx.parseBankPush({ text: ctbcText('2026/12/19 9:05', '1,280', '（附卡）') }, BP_NOW));
+  assert.strictEqual(r.ok, true, r.reason);
+  assert.deepStrictEqual([r.txn.date, r.txn.amount, r.txn.note], ['2026-12-19T09:05', 1280, '附卡']);
+});
+test('中信 App 的存款入帳、廣告通知 → 略過，不算失敗', () => {
+  const dep = plain(ctx.parseBankPush({ text: '【存款入帳通知】您的帳戶於12/19 10:00有2,000元的臺幣存款入帳通知' }, BP_NOW));
+  assert.deepStrictEqual([dep.ok, dep.skip, dep.reason], [false, true, '不是刷卡通知']);
+  const ad = plain(ctx.parseBankPush({ text: '☆轉貸來中信，利率最低…' }, BP_NOW));
+  assert.strictEqual(ad.skip, true);
+  const wallet = plain(ctx.parseBankPush({ text: 'CTBC BANK FamilyMart $40.00' }, BP_NOW));
+  assert.strictEqual(wallet.skip, true);
+});
+test('中信：外幣、退款、未來時間、超過 7 天、日期不對 → 不記', () => {
+  const f = (t) => plain(ctx.parseBankPush({ text: t }, BP_NOW)).reason;
+  assert.strictEqual(f('【刷卡通知】您於 2026/12/19 18:43 中信卡消費USD$12.50元 (正卡)'), '外幣消費，等中信通知信入帳');
+  assert.strictEqual(f('【刷卡通知】您於 2026/12/19 18:43 中信卡消費$12.5元 (正卡)'), '金額有小數，可能是外幣，不記');
+  assert.strictEqual(f('【刷卡通知】您於 2026/12/19 18:43 中信卡消費取消$510元'), '退款或取消的通知不記');
+  assert.strictEqual(f(ctbcText('2026/12/19 21:00', '40')), '通知裡的時間比現在晚，不記');
+  assert.strictEqual(plain(ctx.parseBankPush({ text: ctbcText('2026/12/19 19:55', '40') }, BP_NOW)).ok, true); // 晚 5 分鐘：時鐘誤差，照記
+  assert.strictEqual(f(ctbcText('2026/12/11 12:00', '40')), '超過 7 天的通知不記');
+  assert.strictEqual(f(ctbcText('2026/02/30 12:00', '40')), '通知裡的日期不對');
+});
+test('國泰：卡號末四碼、時間、店名（全形 ｍｏｍｏ 轉半形）', () => {
+  const r = plain(ctx.parseBankPush({ text: '【刷卡通知】金額NT$11元 卡號末四碼3040於 2026/12/19 16:39在ｍｏｍｏ刷卡，點擊查看消費明細' }, BP_NOW));
+  assert.strictEqual(r.ok, true, r.reason);
+  assert.strictEqual(r.kind, 'cathay');
+  assert.strictEqual(r.txnId, 'p_202612191639_11_3040');
+  assert.deepStrictEqual([r.txn.date, r.txn.amount, r.txn.card, r.txn.merchant], ['2026-12-19T16:39', 11, '3040', 'momo']);
+  assert.ok(!/momo/.test(JSON.stringify(r.shape)), 'log 不記店名');
+});
+test('國泰：店名是類別（交通／運輸）、後面有廣告字', () => {
+  const r = plain(ctx.parseBankPush({ text: '【刷卡通知】金額NT$400元 卡號末四碼3040於 2026/12/18 13:01在交通／運輸 刷卡。立即以點數即時折抵，最高可折抵消費金額100%' }, BP_NOW));
+  assert.strictEqual(r.ok, true, r.reason);
+  assert.deepStrictEqual([r.txn.date, r.txn.amount, r.txn.merchant], ['2026-12-18T13:01', 400, '交通/運輸']);
+});
+test('國泰：外幣不記', () => {
+  const r = plain(ctx.parseBankPush({ text: '【刷卡通知】金額USD12.50元 卡號末四碼3040於 2026/12/19 16:39在AMAZON刷卡' }, BP_NOW));
+  assert.strictEqual(r.reason, '外幣消費，等國泰帳單');
+});
+test('沿用 Apple Pay 捷徑的欄位送來（通知放在 merchant）也認得；玉山的交給 EsunPush', () => {
+  assert.strictEqual(ctx.looksLikeBankPush({ merchant: ctbcText('2026/12/19 18:43', '510'), amount: '', card: '' }), true);
+  assert.strictEqual(ctx.looksLikeBankPush({ merchant: '【存款入帳通知】…' }), true); // 會走通知記帳 → 略過，不會被當成 Apple Pay
+  assert.strictEqual(ctx.looksLikeBankPush({ merchant: '全家便利商店', amount: '40', card: 'LINE Pay 0564' }), false);
+  assert.strictEqual(ctx.pushKind(ctx.bankPushText_({ text: '信用卡消費 212元通知' })), 'esun');
+  assert.strictEqual(plain(ctx.parseBankPush({ merchant: ctbcText('2026/12/19 18:43', '510') }, BP_NOW)).ok, true);
+});
+const bpTxn = (o) => Object.assign({ id: 'x', date: '2026-12-19T19:45', amount: 40, card: '0564', source: 'applepay', merged: false }, o);
+test('中信通知：Apple Pay 已經記了（中信任一張卡、10 分鐘內）→ 不新增', () => {
+  const t = plain(ctx.parseBankPush({ text: ctbcText('2026/12/19 19:45', '40') }, BP_NOW)).txn;
+  assert.deepStrictEqual(plain(ctx.decideBankPush(t, [bpTxn({ id: 'a1', date: '2026-12-19T19:46' })])), { result: 'applepay', id: 'a1' });
+  assert.deepStrictEqual(plain(ctx.decideBankPush(t, [bpTxn({ id: 'a2', card: '3638', merged: true })])), { result: 'applepay', id: 'a2' }); // 已經併過通知信也算
+  assert.strictEqual(ctx.decideBankPush(t, [bpTxn({ id: 'a3', date: '2026-12-19T19:30' })]).result, 'create'); // 差 15 分鐘
+  assert.strictEqual(ctx.decideBankPush(t, [bpTxn({ id: 'a4', card: 'esun' })]).result, 'create'); // 不同銀行
+  assert.strictEqual(ctx.decideBankPush(t, [bpTxn({ id: 'a5' })], { a5: true }).result, 'create'); // 已經被別則通知配過
+});
+test('中信通知：通知信已經記了、或用＋記過（1 天內）→ 不新增', () => {
+  const t = plain(ctx.parseBankPush({ text: ctbcText('2026/12/18 19:41', '105') }, BP_NOW)).txn;
+  assert.deepStrictEqual(plain(ctx.decideBankPush(t, [bpTxn({ id: 'e1', source: 'email', date: '2026-12-18T19:41', amount: 105 })])), { result: 'email', id: 'e1' });
+  assert.deepStrictEqual(plain(ctx.decideBankPush(t, [bpTxn({ id: 'm1', source: 'manual', date: '2026-12-18T12:00', amount: 105 })])), { result: 'manual', id: 'm1' });
+  assert.strictEqual(ctx.decideBankPush(t, [bpTxn({ id: 'm2', source: 'manual', date: '2026-12-16T12:00', amount: 105 })]).result, 'create');
+});
+test('國泰通知：只對國泰 3040 的 Apple Pay', () => {
+  const t = plain(ctx.parseBankPush({ text: '【刷卡通知】金額NT$11元 卡號末四碼3040於 2026/12/19 16:39在momo刷卡' }, BP_NOW)).txn;
+  assert.strictEqual(ctx.decideBankPush(t, [bpTxn({ id: 'a1', date: '2026-12-19T16:40', amount: 11 })]).result, 'create'); // 0564 不是國泰
+  assert.strictEqual(ctx.decideBankPush(t, [bpTxn({ id: 'a2', date: '2026-12-19T16:40', amount: 11, card: '3040' })]).result, 'applepay');
+  assert.strictEqual(cardFromName('國泰世華 CUBE卡'), '3040');
+});
+test('Apple Pay 比中信通知晚到 → 併進通知記的那筆（改成 Apple Pay 的店名、卡別）', () => {
+  const push = bpTxn({ id: 'p_202612191945_40_ctbc', source: 'push', card: 'ctbc', merchant: '', category: '其他' });
+  const ap = { date: '2026-12-19T19:46', amount: 40, card: '0564', merchant: 'FamilyMart' };
+  assert.strictEqual(ctx.findPushForApplePay(ap, [push]).id, push.id);
+  assert.strictEqual(ctx.findPushForApplePay(Object.assign({}, ap, { card: 'unknown' }), [push]), null);
+  assert.strictEqual(ctx.findPushForApplePay(Object.assign({}, ap, { amount: 41 }), [push]), null);
+  assert.deepStrictEqual(plain(ctx.mergePatchPushToApplePay(push, ap, '餐飲')),
+    { merchant: 'FamilyMart', merchantRaw: 'FamilyMart', card: '0564', source: 'applepay', pushMerchant: '', category: '餐飲' });
+  const edited = plain(ctx.mergePatchPushToApplePay(Object.assign({}, push, { category: '日用' }), ap, '餐飲'));
+  assert.strictEqual(edited.category, undefined, 'Charlie 改過的分類不蓋掉');
+});
+test('隔天中信通知信 → 補進通知記的那筆（店名、卡別），改過的店名、分類不蓋掉', () => {
+  const push = bpTxn({ id: 'p_202612191843_510_ctbc', source: 'push', card: 'ctbc', date: '2026-12-19T18:43', amount: 510, merchant: '', category: '其他' });
+  const row = { date: '2026-12-19T18:43', amount: 510, last4: '0564', merchant: '鼎泰豐', storeType: '餐廳', txnType: '一般' };
+  assert.strictEqual(findMergeCandidate({ date: row.date, amount: row.amount, card: 'ctbc' }, [push], 'push', 10).id, push.id);
+  assert.deepStrictEqual(plain(ctx.mergePatchForPush(push, row, 'msg1', '餐飲')),
+    { card: '0564', storeType: '餐廳', txnType: '一般', emailMsgId: 'msg1', emailMerchant: '鼎泰豐', merged: true, merchant: '鼎泰豐', merchantRaw: '鼎泰豐', category: '餐飲' });
+  const kept = plain(ctx.mergePatchForPush(Object.assign({}, push, { merchant: '跟同事聚餐', category: '日用' }), row, 'msg1', '餐飲'));
+  assert.strictEqual(kept.merchant, undefined);
+  assert.strictEqual(kept.category, undefined);
+});
+test('帳單：還沒等到通知信的中信通知（卡 ctbc）也算同一筆，不會重複加', () => {
+  const out = plain(matchStatementRows([{ id: 'r1', date: '2026-12-19', amount: 510, card: '0564' }],
+    [{ id: 'p1', date: '2026-12-19T18:43', amount: 510, card: 'ctbc', source: 'push' }], {}));
+  assert.strictEqual(out[0].match, 'p1');
+  const esun = plain(matchStatementRows([{ id: 'r2', date: '2026-12-19', amount: 510, card: 'esun' }],
+    [{ id: 'p1', date: '2026-12-19T18:43', amount: 510, card: 'ctbc', source: 'push' }], {}));
+  assert.strictEqual(esun[0].match, null, '別家銀行不算');
+});
+test('待對帳：中信通知超過 2 天沒對上才問；玉山、國泰的不問；國泰 Apple Pay 不問', () => {
+  const now = '2026-12-22T12:00';
+  assert.strictEqual(CF.needsReconcile({ source: 'push', card: 'ctbc', date: '2026-12-19T18:43', merged: false }, now), true);
+  assert.strictEqual(CF.needsReconcile({ source: 'push', card: 'ctbc', date: '2026-12-19T18:43', merged: true }, now), false);
+  assert.strictEqual(CF.needsReconcile({ source: 'push', card: 'ctbc', date: '2026-12-21T18:43', merged: false }, now), false);
+  assert.strictEqual(CF.needsReconcile({ source: 'push', card: 'esun', date: '2026-12-19T12:08', merged: false }, now), false);
+  assert.strictEqual(CF.needsReconcile({ source: 'push', card: '3040', date: '2026-12-19T16:39', merged: false }, now), false);
+  assert.strictEqual(CF.needsReconcile({ source: 'applepay', card: '3040', date: '2026-12-19T16:39', merged: false }, now), false);
+  assert.strictEqual(CF.needsReconcile({ source: 'applepay', card: '0564', date: '2026-12-19T16:39', merged: false }, now), true);
+  assert.strictEqual(CF.needsReconcile({ source: 'applepay', card: 'unknown', date: '2026-12-19T16:39', merged: false }, now), true);
 });
 
 console.log(`\n${passed} 通過，${failed} 失敗`);

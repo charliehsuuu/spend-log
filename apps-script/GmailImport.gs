@@ -133,6 +133,19 @@ function processMessage_(id, ctx) {
       return;
     }
 
+    // v14：刷卡當下中信通知記的那筆（卡記 'ctbc'、同金額、10 分鐘內）→ 補上店名、卡別、商店類型
+    const ps = findMergeCandidate({ date: row.date, amount: row.amount, card: 'ctbc' }, candidates, 'push', win, used);
+    if (ps) {
+      used[ps.id] = true;
+      const c = classifyTxn(row.merchant, row.storeType, ctx.userRules);
+      if (c.unknownStoreType) ctx.unknownTypes[toFirebaseKey(row.storeType)] = true;
+      const patch = mergePatchForPush(ps, row, id, c.category);
+      Object.keys(patch).forEach((k) => { updates[`txns/${ps.id}/${k}`] = patch[k]; });
+      updates[`meta/mergedEmailRows/${txnId}`] = ps.id;
+      ctx.stats.merged++;
+      return;
+    }
+
     // v10：沒有 Apple Pay 筆 → 找同卡、同金額、3 天內、用＋手動記的 → 併進那筆（不會重複記，分類照手動選的）
     const mn = findMergeCandidate({ date: row.date, amount: row.amount, card: row.last4 }, candidates, 'manual', manualWin, used);
     if (mn) {
