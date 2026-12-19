@@ -562,6 +562,54 @@ test('福委墊款：待請款不分月份、已請款只列這個月、改掉�
   // 查詢還沒回來（null）：只用這個月的
   assert.deepStrictEqual(plain(B.advanceSummary(null, month, '2026-12')).pending.items.map((t) => t.id), ['tp']);
 });
+test('加油（1.13.0）：這個月 0 次也顯示上個月和上次在哪加', () => {
+  const f = (id, date, amount, merchant, category = '加油') => ({ id, date: date + 'T18:00', amount, merchant, category });
+  const all = [
+    f('o1', '2026-10-22', 1136, '北基江翠加油站'),
+    f('n1', '2026-11-09', 1123, 'LINE PAY－加油站人工'),
+    f('n2', '2026-11-29', 1035, '陽光市民加油站'),
+    f('n3', '2026-11-29', 250, 'LINE PAY－加油站人工'),
+    f('nr', '2026-11-30', -100, '陽光市民加油站'), // 退款：金額扣掉，不算一次
+  ];
+  const dec = [f('x', '2026-12-03', 120, '全家', '餐飲')];
+  const s = plain(B.fuelSummary(all, dec, '2026-12'));
+  assert.deepStrictEqual([s.count, s.total], [0, 0]);
+  assert.deepStrictEqual([s.prev.ym, s.prev.count, s.prev.total], ['2026-11', 3, 2308]);
+  assert.strictEqual(s.last.id, 'n2'); // 同一天兩筆：日期一樣，取排序後第一筆，退款不算
+  // 這個月有加油：這個月的資料比較新，優先；剛改掉分類的不算
+  const dec2 = [f('d1', '2026-12-18', 1200, '台塑石油'), f('n2x', '2026-12-02', 999, '改成其他了', '其他')];
+  const all2 = [...all, f('n2x', '2026-12-02', 999, '舊的加油')];
+  const s2 = plain(B.fuelSummary(all2, dec2, '2026-12'));
+  assert.deepStrictEqual([s2.count, s2.total, s2.last.id], [1, 1200, 'd1']);
+  // 看過去的月份：上次加油不會跑到之後的月份
+  const s3 = plain(B.fuelSummary(all, [], '2026-10'));
+  assert.deepStrictEqual([s3.count, s3.total, s3.prev.ym, s3.prev.count, s3.last.id], [1, 1136, '2026-09', 0, 'o1']);
+  // 查詢還沒回來（null）：只用這個月的
+  assert.strictEqual(plain(B.fuelSummary(null, dec2, '2026-12')).count, 1);
+  assert.strictEqual(B.fuelSummary(null, [], '2026-12').last, null);
+});
+test('每月平均（1.13.0）：這個月以前、有資料的月份平均；沒花的月份算 0；這個月和福委墊款不算', () => {
+  const t = (date, amount, category) => ({ date: date + 'T12:00', amount, category });
+  const hist = [
+    t('2026-09-05', 9028, '餐飲'), t('2026-10-05', 6936, '餐飲'), t('2026-11-05', 6361, '餐飲'),
+    t('2026-10-10', 8417, '保險'), t('2026-11-10', 7439, '保險'), t('2026-09-10', 1099, '保險'),
+    t('2026-11-20', 1460, '醫療'), // 只有一個月有：3 個月平均
+    t('2026-11-21', 999, '福委墊款'), // 不算
+    t('2026-12-01', 10000, '孝親費'), // 這個月：不算
+    t('2026-05-01', 5000, '餐飲'), // 超過 6 個月：不算
+  ];
+  const a = plain(B.monthlyAverages(hist, '2026-12'));
+  assert.deepStrictEqual(a.months, ['2026-09', '2026-10', '2026-11']); // 6 月～8 月沒資料，不算進去
+  assert.deepStrictEqual([a.avg['餐飲'], a.avg['保險'], a.avg['醫療']], [7442, 5652, 487]);
+  assert.ok(!('孝親費' in a.avg) && !('福委墊款' in a.avg));
+  assert.deepStrictEqual(plain(B.monthlyAverages([], '2026-12')), { months: [], avg: {} });
+  // 看 11 月：用 11 月以前 6 個月（5～10 月），5 月那筆這次就算進去
+  assert.deepStrictEqual(plain(B.monthlyAverages(hist, '2026-11')).months, ['2026-05', '2026-09', '2026-10']);
+  assert.strictEqual(B.monthsBefore('2027-02', 3), '2026-11');
+  assert.strictEqual(B.monthRangeText(['2026-09', '2026-10', '2026-11']), '9～11 月');
+  assert.strictEqual(B.monthRangeText(['2026-11']), '11 月');
+  assert.strictEqual(B.monthRangeText(['2026-12', '2027-01']), '2026/12～2027/1');
+});
 test('玉山帳單提醒：10 號以後、上個月還沒匯入才出現；跨年也算對', () => {
   assert.strictEqual(B.statementReminder('2026-12-09', {}), null); // 還沒到 10 號
   assert.deepStrictEqual(plain(B.statementReminder('2026-12-10', { esun_202610: { rows: 1 } })), { bank: 'esun', ym: '2026-11', month: 11, key: 'esun_202611' });

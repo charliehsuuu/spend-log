@@ -5,6 +5,7 @@
  *   1. 可以控制的花費：有每月預算，花太快／快用完／超過會提醒（餐飲；購物・日用）
  *   2. 固定支出：房貸、保險、利息，只顯示合計和占比（分期、App 訂閱不算，2026/12/02 Charlie 決定）
  *   3. 特殊支出：分類「特殊」（修車這種不常發生、沒辦法預測的大筆錢），只列出來，不算進預算
+ *   另外：福委墊款（不算個人消費）、加油（1.13.0，單獨整理，跟上個月比）
  *
  * 中信通知信隔天下午才到，所以「花太快」用到昨天為止的金額算速度（今天的還不完整）。
  */
@@ -148,11 +149,81 @@
     return { pending: { items: pending, total: sum(pending) }, done: { items: done, total: sum(done) } };
   }
 
+  // 加油（1.13.0，2026/12/19 Charlie）：首頁單獨一張卡片，沒加油的月份也顯示
+  const FUEL_CAT = '加油';
+  const isFuel = (t) => !!t && t.category === FUEL_CAT;
+
+  /**
+   * 首頁「⛽ 加油」卡片：看的這個月加了幾次、花多少，跟上個月比，還有上次在哪裡加。
+   * @param {Object[]} allFuel    所有月份分類「加油」的交易（Firebase 用 category 查出來的）；還沒讀到可以給 null
+   * @param {Object[]} monthTxns  看的這個月的交易（比較新，優先）
+   * @param {string} ym           'YYYY-MM'
+   * @return {{ym: string, count: number, total: number, prev: {ym: string, count: number, total: number}, last: Object|null}}
+   *   count 只算金額大於 0 的（退款不算一次）；total 含退款
+   */
+  function fuelSummary(allFuel, monthTxns, ym) {
+    const map = new Map();
+    for (const t of allFuel || []) if (isFuel(t)) map.set(t.id, t);
+    for (const t of monthTxns || []) if (isFuel(t)) map.set(t.id, t);
+    // 這個月的交易裡已經不是加油的（剛改掉分類），不要從舊的查詢結果殘留
+    const monthIds = new Set((monthTxns || []).map((t) => t.id));
+    const monthFuel = new Set((monthTxns || []).filter(isFuel).map((t) => t.id));
+    const live = [...map.values()].filter((t) => !monthIds.has(t.id) || monthFuel.has(t.id));
+    const stat = (m) => {
+      const list = live.filter((t) => String(t.date).slice(0, 7) === m);
+      return { ym: m, count: list.filter((t) => amountOf(t) > 0).length, total: sum(list) };
+    };
+    const last = live
+      .filter((t) => amountOf(t) > 0 && String(t.date).slice(0, 7) <= ym)
+      .sort((a, b) => String(b.date).localeCompare(String(a.date)))[0] || null;
+    return { ...stat(ym), prev: stat(prevMonth(ym)), last };
+  }
+
   /** 'YYYY-MM' 的上一個月 */
   function prevMonth(ym) {
     const [y, m] = String(ym).split('-').map(Number);
     const t = y * 12 + (m - 1) - 1;
     return `${Math.floor(t / 12)}-${String((t % 12) + 1).padStart(2, '0')}`;
+  }
+
+  /** ym 往前 n 個月（n=1 就是上個月） */
+  function monthsBefore(ym, n) {
+    let m = ym;
+    for (let i = 0; i < n; i++) m = prevMonth(m);
+    return m;
+  }
+
+  // 首頁分類清單的「每月平均」（1.13.0，2026/12/19 Charlie）
+  const AVG_MONTHS = 6;
+
+  /**
+   * 每一類每月平均花多少：看的這個月以前的月份，最多 6 個月；這個月還沒過完，不算。
+   * 只算 App 有資料的月份（資料從 2026/09 開始）；有資料的月份裡這一類沒花錢就算 0。福委墊款不算。
+   * @param {Object[]} hist  這個月以前的交易（多給的會被濾掉）
+   * @param {string} ym      'YYYY-MM'，看的這個月
+   * @return {{months: string[], avg: Object<string, number>}}  months 舊到新；avg 沒有的類別就是之前沒花過
+   */
+  function monthlyAverages(hist, ym, maxMonths = AVG_MONTHS) {
+    const span = [];
+    for (let i = maxMonths; i >= 1; i--) span.push(monthsBefore(ym, i));
+    const list = personal(hist).filter((t) => t && span.includes(String(t.date).slice(0, 7)));
+    const months = span.filter((m) => list.some((t) => String(t.date).slice(0, 7) === m));
+    const totals = {};
+    for (const t of list) totals[t.category] = (totals[t.category] || 0) + amountOf(t);
+    const avg = {};
+    if (months.length) for (const [c, v] of Object.entries(totals)) avg[c] = Math.round(v / months.length);
+    return { months, avg };
+  }
+
+  /** ['2026-09','2026-10','2026-11'] →「9～11 月」；跨年 →「2026/12～2027/2」；一個月 →「11 月」 */
+  function monthRangeText(months) {
+    if (!months || !months.length) return '';
+    const a = months[0];
+    const z = months[months.length - 1];
+    const mo = (m) => Number(m.slice(5, 7));
+    if (a === z) return `${mo(a)} 月`;
+    if (a.slice(0, 4) === z.slice(0, 4)) return `${mo(a)}～${mo(z)} 月`;
+    return `${a.slice(0, 4)}/${mo(a)}～${z.slice(0, 4)}/${mo(z)}`;
   }
 
   const STATEMENT_DAY = 10; // 玉山帳單每月 10 號左右寄到
@@ -171,5 +242,5 @@
     return done ? null : { bank: 'esun', ym, month: Number(ym.slice(5, 7)), key };
   }
 
-  root.SpendBudget = { BUDGET_ITEMS, FIXED_CATS, SPECIAL_CAT, ADVANCE_CAT, isAdvance, personal, advanceSummary, NEAR_RATIO, PACE_MIN_DAYS, MAX_BUDGET, STATEMENT_DAY, daysInMonth, resolveBudgets, budgetStatus, statusText, summarizeMonth, prevMonth, statementReminder };
+  root.SpendBudget = { BUDGET_ITEMS, FIXED_CATS, SPECIAL_CAT, ADVANCE_CAT, isAdvance, personal, advanceSummary, NEAR_RATIO, PACE_MIN_DAYS, MAX_BUDGET, STATEMENT_DAY, daysInMonth, resolveBudgets, budgetStatus, statusText, summarizeMonth, prevMonth, statementReminder, FUEL_CAT, isFuel, fuelSummary, AVG_MONTHS, monthsBefore, monthlyAverages, monthRangeText };
 })(typeof window !== 'undefined' ? window : globalThis);

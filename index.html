@@ -61,8 +61,7 @@ input, select { font: inherit; color: inherit; font-size: 16px; }
 .view > :not(.deco) { position: relative; z-index: 1; }
 .deco-glow { top: 0; left: 0; right: 0; height: calc(env(safe-area-inset-top) + 200px); background: radial-gradient(70% 100% at 0% 0%, #dfe9ff 0%, transparent 70%), radial-gradient(70% 100% at 100% 0%, #d8f3e8 0%, transparent 70%); }
 .deco-strip { top: calc(env(safe-area-inset-top) + 2px); left: 0; right: 0; height: 72px; }
-.chart-deco { position: absolute; inset: 0; pointer-events: none; }
-.chart-deco svg, .deco-add svg { display: block; width: 100%; height: 100%; }
+.deco-add svg { display: block; width: 100%; height: 100%; }
 .deco-foot { width: 280px; max-width: 100%; margin: 26px auto 0; pointer-events: none; }
 .deco-foot svg { display: block; width: 100%; height: auto; }
 .amount-wrap { position: relative; flex: none; }
@@ -109,12 +108,12 @@ input, select { font: inherit; color: inherit; font-size: 16px; }
 .empty { color: var(--muted); text-align: center; padding: 28px 8px; }
 
 /* 首頁 */
-.chart-wrap { position: relative; width: min(70vw, 270px); height: min(70vw, 270px); margin: 4px auto 6px; }
-.chart-wrap::before { content: ""; position: absolute; inset: 14%; border-radius: 50%; background: radial-gradient(circle at 50% 35%, #ffffff 0%, #f2f6fd 100%); box-shadow: inset 0 2px 8px rgba(40, 80, 160, .10); }
+.chart-wrap { position: relative; width: 100%; height: min(78vw, 300px); margin: 4px auto 6px; }
+.chart-wrap::before { content: ""; position: absolute; left: 50%; top: 50%; width: var(--hole, 150px); height: var(--hole, 150px); transform: translate(-50%, -50%); border-radius: 50%; background: radial-gradient(circle at 50% 35%, #ffffff 0%, #f2f6fd 100%); box-shadow: inset 0 2px 8px rgba(40, 80, 160, .10); }
 .chart-wrap canvas { position: relative; filter: drop-shadow(0 6px 10px rgba(40, 80, 160, .14)); }
 .chart-center { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; pointer-events: none; }
 .chart-center .lbl { font-size: 13px; color: var(--muted); font-weight: 600; }
-.chart-center .total { font-size: 30px; font-weight: 800; line-height: 1.2; }
+.chart-center .total { font-size: 26px; font-weight: 800; line-height: 1.2; }
 .chart-center .cnt { font-size: 13px; color: var(--muted); }
 .cat-list { list-style: none; margin-top: 10px; }
 .cat-row { display: grid; grid-template-columns: 40px 1fr auto; align-items: center; gap: 12px; width: 100%; padding: 10px 2px; text-align: left; border-bottom: 1px solid var(--surface2); }
@@ -123,6 +122,10 @@ input, select { font: inherit; color: inherit; font-size: 16px; }
 .cat-row > span { min-width: 0; }
 .cat-ico { width: 40px; height: 40px; border-radius: 13px; display: grid; place-items: center; font-size: 20px; box-shadow: inset 0 -2px 0 rgba(20, 35, 70, .06), inset 0 1px 0 rgba(255, 255, 255, .7); }
 .cat-name { display: block; font-weight: 700; }
+.cat-line { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+.cat-line .cat-name { flex: none; }
+.cat-avg { font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cat-note { font-size: 12px; color: var(--muted); text-align: center; padding: 8px 0 2px; }
 .cat-bar { display: block; height: 7px; border-radius: 4px; background: var(--surface2); margin-top: 5px; overflow: hidden; }
 .cat-bar i { display: block; height: 100%; border-radius: 4px; box-shadow: inset 0 1px 0 rgba(255, 255, 255, .35); }
 .cat-amt { text-align: right; font-weight: 800; }
@@ -132,7 +135,7 @@ input, select { font: inherit; color: inherit; font-size: 16px; }
 .hint { background: #fff6e5; color: #7a4a00; border-radius: 12px; padding: 8px 12px; font-size: 14px; margin-top: 8px; }
 
 /* 花費提醒（圓餅圖下面；第 4 階段） */
-.bud-box { display: grid; gap: 10px; margin: 4px 0 8px; }
+.bud-box { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; margin: 4px 0 8px; } /* 長的一行（加油卡片）不撐開 */
 .bud-block { border: 1px solid var(--border); border-radius: 16px; padding: 11px 13px; background: linear-gradient(180deg, #ffffff 0%, #f8fafd 100%); box-shadow: 0 2px 6px rgba(40, 80, 160, .05); }
 .bud-block.warn { background: #fff7e8; border-color: #f6d79a; }
 .bud-block.bad { background: #fdeceb; border-color: #f3b8b3; }
@@ -173,6 +176,9 @@ input, select { font: inherit; color: inherit; font-size: 16px; }
 .cf-acts a.cf-btn { display: inline-flex; align-items: center; justify-content: center; height: 46px; padding: 0 16px; color: inherit; text-decoration: none; }
 .tag.adv { background: #e0f3f7; color: #1d6b7a; }
 .adv-sum { font-size: 15px; font-weight: 700; margin: 2px 0 4px; }
+.bud-fuel { display: block; width: 100%; text-align: left; font: inherit; color: inherit; cursor: pointer; background: linear-gradient(135deg, #fffaf0 0%, #fff4d6 100%); border-color: #f5dc93; }
+.fuel-sum { font-size: 15px; font-weight: 700; margin: 2px 0 2px; }
+.bud-fuel .note { font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .adv-sum.due .num { color: #1d6b7a; }
 .adv-done { margin-top: 6px; font-size: 14px; }
 .adv-done summary { cursor: pointer; color: var(--muted); }
@@ -250,9 +256,9 @@ input, select { font: inherit; color: inherit; font-size: 16px; }
 .date-input { background: var(--surface); border: 1px solid var(--border); border-radius: 999px; padding: 6px 12px; min-width: 0; max-width: 62%; box-shadow: var(--shadow); }
 .amount-display { text-align: center; font-size: 48px; font-weight: 800; padding: 2px 0 8px; background: linear-gradient(180deg, #1f4fd6, #10a77a); -webkit-background-clip: text; background-clip: text; color: transparent; }
 .amount-display.zero { background: none; color: #c9d3e1; }
-.cat-grid { display: grid; grid-template-columns: repeat(5, 1fr); gap: 7px; }
-.cat-btn { display: flex; flex-direction: column; align-items: center; gap: 1px; padding: 7px 2px; border-radius: 15px; background: var(--surface); border: 2px solid transparent; font-size: 12px; line-height: 1.3; box-shadow: 0 2px 0 #e1e7f0, 0 3px 8px rgba(40, 80, 160, .05); }
-.cat-btn .e { font-size: 23px; }
+.cat-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; } /* 1.13.0：字放大，改一排 4 個，「停車／監理」才放得下 */
+.cat-btn { display: flex; flex-direction: column; align-items: center; gap: 1px; padding: 8px 2px; border-radius: 15px; background: var(--surface); border: 2px solid transparent; font-size: 15px; font-weight: 600; line-height: 1.3; white-space: nowrap; box-shadow: 0 2px 0 #e1e7f0, 0 3px 8px rgba(40, 80, 160, .05); }
+.cat-btn .e { font-size: 25px; }
 .cat-btn:active { transform: translateY(1px) scale(.96); }
 .cat-btn.on { border-color: var(--c); background: color-mix(in srgb, var(--c) 14%, var(--surface)); font-weight: 800; box-shadow: 0 2px 0 color-mix(in srgb, var(--c) 45%, #e1e7f0), 0 4px 12px color-mix(in srgb, var(--c) 25%, transparent); }
 .seg { display: flex; flex-wrap: wrap; background: var(--surface2); border-radius: 14px; padding: 4px; gap: 4px; box-shadow: inset 0 1px 3px rgba(20, 35, 70, .06); }
@@ -337,7 +343,6 @@ input, select { font: inherit; color: inherit; font-size: 16px; }
     </div>
     <div class="card">
       <div class="chart-wrap">
-        <div class="chart-deco" aria-hidden="true"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 270 270" aria-hidden="true"><g transform="translate(6 8)"><rect x="0" y="18" width="24" height="7" rx="3.5" fill="#ffe08a" stroke="#f0b54a" stroke-width="1.2"/><rect x="0" y="12" width="24" height="7" rx="3.5" fill="#ffe08a" stroke="#f0b54a" stroke-width="1.2"/><rect x="0" y="6" width="24" height="7" rx="3.5" fill="#ffe08a" stroke="#f0b54a" stroke-width="1.2"/></g><g transform="translate(40 10)"><circle r="5.5" fill="#ffe08a" stroke="#f0b54a" stroke-width="1.4"/><circle r="3.2" fill="none" stroke="#f0b54a" stroke-width="1" opacity=".7"/></g><path transform="translate(50 26) scale(0.7)" d="M0 -6 Q1 -1 6 0 Q1 1 0 6 Q-1 1 -6 0 Q-1 -1 0 -6 Z" fill="#7fd1b3"/><g transform="translate(232 4) scale(0.62)"><path d="M0 4 Q0 0 4 0 H30 Q34 0 34 4 V50 L29.5 46 L25 50 L20.5 46 L16 50 L11.5 46 L7 50 L2.5 46 L0 48 Z" fill="#fff" stroke="#9db6f5" stroke-width="1.6" stroke-linejoin="round"/><rect x="6" y="8" width="16" height="4" rx="2" fill="#8fb0f7"/><rect x="6" y="17" width="22" height="3" rx="1.5" fill="#dbe6ff"/><rect x="6" y="24" width="18" height="3" rx="1.5" fill="#dbe6ff"/><rect x="6" y="31" width="20" height="3" rx="1.5" fill="#dbe6ff"/><rect x="6" y="38" width="10" height="4" rx="2" fill="#7fd1b3"/></g><text x="222" y="16" font-family="-apple-system, Helvetica, Arial" font-weight="800" font-size="12" fill="#b9cdfa" text-anchor="middle">%</text><g transform="translate(6 236)"><path d="M6 9 V5 a4 4 0 0 1 8 0 V9" fill="none" stroke="#f08bb4" stroke-width="1.6"/><rect x="0" y="7" width="20" height="18" rx="4" fill="#ffd9e8" stroke="#f08bb4" stroke-width="1.6"/></g><g transform="translate(36 258)"><circle r="4.5" fill="#ffe08a" stroke="#f0b54a" stroke-width="1.4"/><circle r="2.6" fill="none" stroke="#f0b54a" stroke-width="1" opacity=".7"/></g><path transform="translate(30 238) scale(0.6)" d="M0 -6 Q1 -1 6 0 Q1 1 0 6 Q-1 1 -6 0 Q-1 -1 0 -6 Z" fill="#f0b54a"/><g transform="translate(236 228) scale(0.62)"><rect x="0" y="0" width="40" height="54" rx="9" fill="#e3f6ee" stroke="#5cc49a" stroke-width="1.6"/><rect x="6" y="6" width="28" height="12" rx="3" fill="#fff" stroke="#9ad9bf" stroke-width="1"/><rect x="22" y="10" width="9" height="4" rx="1" fill="#5cc49a"/><rect x="6" y="23" width="8" height="7" rx="2" fill="#ffffff" stroke="#9ad9bf" stroke-width=".8"/><rect x="16" y="23" width="8" height="7" rx="2" fill="#ffffff" stroke="#9ad9bf" stroke-width=".8"/><rect x="26" y="23" width="8" height="7" rx="2" fill="#9ad9bf" stroke="#9ad9bf" stroke-width=".8"/><rect x="6" y="33" width="8" height="7" rx="2" fill="#ffffff" stroke="#9ad9bf" stroke-width=".8"/><rect x="16" y="33" width="8" height="7" rx="2" fill="#ffffff" stroke="#9ad9bf" stroke-width=".8"/><rect x="26" y="33" width="8" height="7" rx="2" fill="#9ad9bf" stroke="#9ad9bf" stroke-width=".8"/><rect x="6" y="43" width="8" height="7" rx="2" fill="#ffffff" stroke="#9ad9bf" stroke-width=".8"/><rect x="16" y="43" width="8" height="7" rx="2" fill="#ffffff" stroke="#9ad9bf" stroke-width=".8"/><rect x="26" y="43" width="8" height="7" rx="2" fill="#9ad9bf" stroke="#9ad9bf" stroke-width=".8"/></g><text x="226" y="262" font-family="-apple-system, Helvetica, Arial" font-weight="800" font-size="12" fill="#9ad9bf" text-anchor="middle">+</text></svg></div>
         <canvas id="chart" role="img" aria-label="本月各分類支出圓餅圖"></canvas>
         <div class="chart-center">
           <span class="lbl">本月支出</span>
@@ -535,7 +540,7 @@ const firebaseConfig = {
   appId: '1:833479142427:web:1d2bb46bbb4e5093065cbe',
 };
 
-const APP_VERSION = '1.12.0';
+const APP_VERSION = '1.13.0';
 const TZ = 'Asia/Taipei';
 
 const CATEGORIES = [
@@ -552,6 +557,7 @@ const CATEGORIES = [
   { id: '保險', emoji: '🛡️', color: '#8edbb4' },
   { id: '利息', emoji: '💸', color: '#e6b0f0' },
   { id: '孝親費', emoji: '🧧', color: '#f7a5a5' }, // 給爸媽的錢（2026/12/08 新增；不算固定支出）
+  { id: '交際費', emoji: '🥂', color: '#b48fd9' }, // 請客、送禮、應酬（2026/12/19 新增）
   { id: '福委墊款', emoji: '🧾', color: '#9fd3e0', advance: true }, // 幫部門先墊、之後請款（1.9.0）：不算個人消費，自動分類不會用到
   { id: '特殊', emoji: '⚡', color: '#b8c2d0' }, // 修車這種不常發生的大筆錢：只標示，不算進預算（第 4 階段）
   { id: '其他', emoji: '📦', color: '#d9dfe7' },
@@ -683,6 +689,10 @@ const state = {
   mealPrefsUnsub: null,
   advances: null, // 所有月份的福委墊款（首頁「待請款」不分月份）；還沒讀到是 null
   advUnsub: null,
+  hist: null, // 看的這個月以前 6 個月的交易：分類清單的「每月平均」用；還沒讀到是 null
+  histUnsub: null,
+  fuel: null, // 所有月份的加油（首頁「⛽ 加油」跟上個月比、上次在哪加）；還沒讀到是 null
+  fuelUnsub: null,
   recent: [], // 最近 60 天的交易：首頁「請你確認」用（不受看哪個月影響）
   recentUnsub: null,
   orders: null, // /users/{uid}/orders：網購訂單的品項（Apps Script 讀訂單信寫的）
@@ -744,6 +754,7 @@ function start() {
     stopBudgets();
     stopStatements();
     stopAdvances();
+    stopFuel();
     stopConfirm();
     stopMealPrefs();
     closeOverlay('#ov-meal');
@@ -791,6 +802,7 @@ function denyAccess() {
   stopBudgets();
   stopStatements();
   stopAdvances();
+  stopFuel();
   stopConfirm();
   stopMealPrefs();
   signOut(auth);
@@ -813,12 +825,37 @@ function stopListening() {
     state.unsub();
     state.unsub = null;
   }
+  stopHist();
+}
+
+// 每月平均（1.13.0）：看的這個月以前 6 個月的交易，切換月份就重查
+function listenHist(ym) {
+  stopHist();
+  const from = SpendBudget.monthsBefore(ym, SpendBudget.AVG_MONTHS);
+  const to = SpendBudget.prevMonth(ym);
+  const q = query(txnsRef(), orderByChild('date'), startAt(from), endAt(to + '\uf8ff'));
+  state.histUnsub = onValue(q, (snap) => {
+    if (ym !== state.ym) return;
+    const list = [];
+    snap.forEach((child) => { list.push(normalize(child.key, child.val())); });
+    state.hist = list;
+    renderHome();
+  }, (err) => console.error('History read error:', err));
+}
+
+function stopHist() {
+  if (state.histUnsub) {
+    state.histUnsub();
+    state.histUnsub = null;
+  }
+  state.hist = null;
 }
 
 function listenMonth() {
   stopListening();
   const ym = state.ym;
   const q = query(txnsRef(), orderByChild('date'), startAt(ym), endAt(ym + ''));
+  listenHist(ym);
   state.unsub = onValue(q, (snap) => {
     if (ym !== state.ym) return;
     const list = [];
@@ -835,6 +872,7 @@ function listenMonth() {
       if (!state.budUnsub) listenBudgets();
       if (!state.stmtUnsub) listenStatements();
       if (!state.advUnsub) listenAdvances();
+      if (!state.fuelUnsub) listenFuel();
       if (!state.recentUnsub) listenConfirm();
       if (!state.mealPrefsUnsub) listenMealPrefs();
       setTimeout(checkMeals, 600); // 畫面先出來再問
@@ -1118,6 +1156,26 @@ function listenAdvances() {
   }, (err) => console.error('Advances read error:', err));
 }
 
+// 加油（1.13.0）：用分類查所有月份的，這樣才能跟上個月比、知道上次在哪加
+function listenFuel() {
+  stopFuel();
+  const q = query(txnsRef(), orderByChild('category'), equalTo(SpendBudget.FUEL_CAT));
+  state.fuelUnsub = onValue(q, (snap) => {
+    const list = [];
+    snap.forEach((child) => { list.push(normalize(child.key, child.val())); });
+    state.fuel = list;
+    renderBudget();
+  }, (err) => console.error('Fuel read error:', err));
+}
+
+function stopFuel() {
+  if (state.fuelUnsub) {
+    state.fuelUnsub();
+    state.fuelUnsub = null;
+  }
+  state.fuel = null;
+}
+
 function stopAdvances() {
   if (state.advUnsub) {
     state.advUnsub();
@@ -1339,15 +1397,23 @@ function renderHome() {
   const posSum = pos.reduce((s, r) => s + r.amt, 0);
   drawChart(pos);
 
+  // 每月平均（1.13.0，2026/12/19 Charlie）：這個月以前的月份平均，這個月還沒過完不算
+  const av = state.hist ? SpendBudget.monthlyAverages(state.hist.map((t) => ({ ...t, category: catOf(t.category).id })), state.ym) : null;
+  const avgHTML = (id) => {
+    if (!av || !av.months.length) return '';
+    return id in av.avg ? `<span class="cat-avg">每月平均 <span class="num">${money(av.avg[id])}</span></span>` : '<span class="cat-avg">之前沒有</span>';
+  };
+  const avgNote = av && av.months.length && rows.length
+    ? `<li class="cat-note">每月平均：${esc(SpendBudget.monthRangeText(av.months))}，共 ${av.months.length} 個月（這個月不算）</li>` : '';
   $('#cat-list').innerHTML = rows.length
     ? rows.map((r) => {
       const p = r.amt > 0 && posSum ? r.amt / posSum : 0;
       return `<li><button class="cat-row" data-cat="${esc(r.id)}">
         <span class="cat-ico" style="background:linear-gradient(135deg,${r.color}66,${r.color}2b)">${r.emoji}</span>
-        <span><span class="cat-name">${esc(r.id)}</span><span class="cat-bar"><i style="width:${(p * 100).toFixed(1)}%;background:${r.color}"></i></span></span>
+        <span><span class="cat-line"><span class="cat-name">${esc(r.id)}</span>${avgHTML(r.id)}</span><span class="cat-bar"><i style="width:${(p * 100).toFixed(1)}%;background:${r.color}"></i></span></span>
         <span class="cat-amt num${r.amt < 0 ? ' refund' : ''}">${money(r.amt)}<small>${pctText(p)}</small></span>
       </button></li>`;
-    }).join('')
+    }).join('') + avgNote
     : '<li class="empty">這個月還沒有記帳<br>按右下角 ＋ 記第一筆</li>';
   renderBudget();
 }
@@ -1363,7 +1429,9 @@ function renderBudget() {
   const adv = SpendBudget.advanceSummary(state.advances, state.txns, state.ym);
   const hasAdv = adv.pending.items.length || adv.done.items.length;
   const qs = typeof SpendConfirm !== 'undefined' ? SpendConfirm.questions(state.recent, state.orders, taipeiNow()) : [];
-  if (!state.txns.length && !rem && !hasAdv && !qs.length) { box.innerHTML = ''; box.hidden = true; return; }
+  const fuel = state.fuel ? SpendBudget.fuelSummary(state.fuel, state.txns, state.ym) : null;
+  const hasFuel = !!fuel && (fuel.count > 0 || fuel.prev.count > 0);
+  if (!state.txns.length && !rem && !hasAdv && !qs.length && !hasFuel) { box.innerHTML = ''; box.hidden = true; return; }
   const m = SpendBudget.summarizeMonth(state.txns, state.ym, today, state.budgets);
   const parts = [];
   if (qs.length) parts.push(confirmBlockHTML(qs));
@@ -1387,6 +1455,7 @@ function renderBudget() {
       ${m.budgets.map(budgetItemHTML).join('')}
     </div>`);
   }
+  if (fuel) parts.push(fuelBlockHTML(fuel));
   // 保費用玉山卡扣，玉山沒有每天的通知信，要等每月 10 號左右的帳單匯入才會出現 → 這個月還沒有保費時提醒一下
   const insNote = state.ym === ymOf(taipeiNow()) && !m.fixed.items.some((x) => x.cat === '保險')
     ? '<div class="note">保費要等玉山帳單（每月 10 號左右）匯入後才會出現</div>' : '';
@@ -1425,6 +1494,19 @@ function renderBudget() {
   }
   box.innerHTML = parts.join('');
   box.hidden = !parts.length;
+}
+
+// ⛽ 加油（1.13.0，2026/12/19 Charlie）：沒加油的月份也顯示，跟上個月比；點了看這個月的加油明細
+function fuelBlockHTML(f) {
+  const cur = state.ym === ymOf(taipeiNow());
+  const label = (ym, rel) => (cur ? rel : `${Number(ym.slice(5, 7))} 月`);
+  const md = (d) => `${Number(d.slice(5, 7))}/${Number(d.slice(8, 10))}`;
+  const last = f.last ? `・上次 ${esc(md(f.last.date))} ${esc(displayName(f.last))}` : '';
+  return `<button type="button" class="bud-block bud-fuel" data-fuel>
+    <div class="bud-head"><span>⛽ 加油</span><small>看明細 ›</small></div>
+    <div class="fuel-sum">${label(f.ym, '這個月')} ${f.count} 次 <span class="num">${money(f.total)}</span></div>
+    <div class="note">${label(f.prev.ym, '上個月')} ${f.prev.count} 次 <span class="num">${money(f.prev.total)}</span>${last}</div>
+  </button>`;
 }
 
 // 「🔔 請你確認」：自動判斷不出來的才問；回答完就消失
@@ -1492,24 +1574,46 @@ function budgetItemHTML(b) {
   </div>`;
 }
 
+// 圓環外側寫「類別＋百分比」（1.13.0，2026/12/19 Charlie：拿掉四個裝飾圖示，一眼看出是什麼類別）
+const SLICE_SHORT = { '停車／監理': '停車', '數位／訂閱': '訂閱' }; // 名稱太長放不下
+const SLICE_LABEL_MIN = 0.06; // 不到 6% 不標，免得字疊在一起（下面清單看得到）
 const sliceLabels = {
   id: 'sliceLabels',
   afterDatasetsDraw(c) {
+    const meta = c.getDatasetMeta(0).data;
+    // 圓環中間的白色圓底跟著真正的洞大小（畫布寬度會變）
+    if (meta[0]) {
+      const hole = Math.round(meta[0].innerRadius * 2 + 20) + 'px';
+      const wrap = c.canvas.parentNode;
+      if (wrap && wrap.style.getPropertyValue('--hole') !== hole) wrap.style.setProperty('--hole', hole);
+    }
     if (chartEmpty) return;
     const data = c.data.datasets[0].data;
     const sum = data.reduce((a, b) => a + b, 0);
     if (!sum) return;
     const { ctx } = c;
+    const lh = 15;
     ctx.save();
-    ctx.fillStyle = '#2b3648';
-    ctx.font = '600 12px -apple-system, "PingFang TC", sans-serif';
-    ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    c.getDatasetMeta(0).data.forEach((arc, i) => {
+    meta.forEach((arc, i) => {
       const p = data[i] / sum;
-      if (p < 0.06) return;
-      const { x, y } = arc.tooltipPosition();
-      ctx.fillText(Math.round(p * 100) + '%', x, y);
+      if (p < SLICE_LABEL_MIN) return;
+      const mid = (arc.startAngle + arc.endAngle) / 2;
+      const cos = Math.cos(mid);
+      const sin = Math.sin(mid);
+      const r = arc.outerRadius + 10;
+      const x = arc.x + cos * r;
+      const y = arc.y + sin * r;
+      // 右邊的字往右長、左邊的往左長；上面的往上、下面的往下
+      ctx.textAlign = cos > 0.25 ? 'left' : cos < -0.25 ? 'right' : 'center';
+      const top = sin > 0.25 ? y : sin < -0.25 ? y - lh * 2 : y - lh;
+      const name = c.data.labels[i];
+      ctx.font = '600 12px -apple-system, "PingFang TC", sans-serif';
+      ctx.fillStyle = '#5b6678';
+      ctx.fillText(SLICE_SHORT[name] || name, x, top + lh / 2);
+      ctx.font = '800 13px -apple-system, "PingFang TC", sans-serif';
+      ctx.fillStyle = '#2b3648';
+      ctx.fillText(Math.round(p * 100) + '%', x, top + lh * 1.5);
     });
     ctx.restore();
   },
@@ -1530,7 +1634,7 @@ function drawChart(rows) {
         cutout: '64%',
         responsive: true,
         maintainAspectRatio: false,
-        layout: { padding: 6 },
+        layout: { padding: { top: 36, bottom: 36, left: 52, right: 52 } }, // 外側留位置寫類別
         animation: { duration: 700, easing: 'easeOutQuart' },
         plugins: {
           legend: { display: false },
@@ -1896,6 +2000,7 @@ $('#budget-box').addEventListener('click', (e) => {
   const fee = e.target.closest('[data-fee-done]');
   if (fee) { doneFee(fee.dataset.feeDone); return; }
   if (e.target.closest('a[href^="tel:"]')) return; // 撥號交給手機
+  if (e.target.closest('[data-fuel]')) { openCategory(SpendBudget.FUEL_CAT); return; }
   const id = e.target.closest('[data-id]')?.dataset.id;
   if (id) openEdit(id);
 });
