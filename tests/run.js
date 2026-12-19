@@ -7,7 +7,7 @@ const vm = require('vm');
 const assert = require('assert');
 
 const ctx = vm.createContext({ console });
-for (const f of ['Parser.gs', 'SenderCheck.gs', 'Classify.gs', 'ApplePay.gs', 'Merge.gs', 'Recurring.gs', 'Statement.gs', 'Orders.gs', 'Invoices.gs']) {
+for (const f of ['Parser.gs', 'SenderCheck.gs', 'Classify.gs', 'ApplePay.gs', 'Merge.gs', 'Recurring.gs', 'Statement.gs', 'Orders.gs', 'Invoices.gs', 'EsunPush.gs']) {
   vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'apps-script', f), 'utf8'), ctx, { filename: f });
 }
 // App 的花費提醒計算（第 4 階段）
@@ -701,6 +701,27 @@ test('請你確認：其他不問；Apple Pay／v10 後用＋記的中信卡超�
   assert.deepStrictEqual(plain(CF.questions(list, {}, now)).map((x) => [x.kind, x.txn.id]), [['reconcile', 'ap'], ['reconcile', 'mn']]);
 });
 
+test('年費提醒（1.11.0）：有「年費」、金額是正的才提醒；按過「已處理」不再出現；退回的年費不提醒', () => {
+  const now = '2026-12-19T12:00';
+  const list = [
+    ctxn('fee', '2026-12-10T12:00', { source: 'statement', card: '0564', merchant: '年費', merchantRaw: '年費', amount: 1800 }),
+    ctxn('feeEsun', '2026-12-08T12:00', { source: 'statement', card: 'esun', merchant: '信用卡年費', amount: 2400 }),
+    ctxn('back', '2026-12-11T12:00', { source: 'statement', card: '0564', merchant: '年費退回', amount: -1800 }),
+    ctxn('done', '2026-12-09T12:00', { source: 'statement', card: 'fubon_card', merchant: '年費', amount: 1200, confirmed: true }),
+    ctxn('food', '2026-12-12T12:00', { merchant: '全聯' }),
+  ];
+  const q = plain(CF.questions(list, null, now));
+  assert.deepStrictEqual(q.map((x) => [x.kind, x.txn.id]), [['fee', 'fee'], ['fee', 'feeEsun']]);
+  assert.deepStrictEqual(plain(CF.feeBank(list[0])), { name: '中信', tel: '02-2745-8080' });
+  assert.strictEqual(CF.feeBank(list[1]).name, '玉山');
+  assert.strictEqual(CF.feeBank(list[3]).name, '富邦');
+  assert.strictEqual(CF.feeBank(ctxn('c', now, { card: 'cash' })), null); // 卡別不明：不附電話
+  // 全形「年費」、只出現在原始店名也算
+  assert.strictEqual(CF.isAnnualFee(ctxn('x', now, { merchant: '中信卡', merchantRaw: '中信卡　年費', amount: 300 })), true);
+  // 年費優先：就算是 Apple Pay 超過 2 天沒合併，也先問年費
+  assert.strictEqual(CF.questions([ctxn('ap', '2026-12-10T12:00', { source: 'applepay', merchant: '年費', amount: 100 })], null, now)[0].kind, 'fee');
+});
+
 // ---------- 第二階段：電子發票統編（Invoices.gs）----------
 console.log('\n電子發票（Invoices.gs）');
 // 結構照真實 momo 發票信；統編、號碼是假的
@@ -733,6 +754,58 @@ test('公司統編 → 福委墊款；沒統編、別家統編 → 分類不動�
   assert.deepStrictEqual(plain(ctx.invoicePatch({ buyer: '' }, {}, TAX)), { confirmed: true });
   assert.deepStrictEqual(plain(ctx.invoicePatch({ buyer: '87654321' }, {}, TAX)), { confirmed: true });
   assert.deepStrictEqual(plain(ctx.invoicePatch({ buyer: '' }, {}, '')), { confirmed: true });
+});
+
+console.log('\n玉山推播（EsunPush.gs）');
+const PUSH_NOW = '2026-12-19T12:08';
+test('「信用卡消費 212元通知」→ 玉山卡 212、收到的時間、店名空白', () => {
+  const r = plain(ctx.parseEsunPush({ text: '信用卡消費 212元通知' }, PUSH_NOW));
+  assert.strictEqual(r.ok, true);
+  assert.strictEqual(r.txnId, 'p_202612191208_212');
+  assert.deepStrictEqual(r.txn, { date: PUSH_NOW, amount: 212, merchant: '', merchantRaw: '', category: '其他', card: 'esun', source: 'push', storeType: '', txnType: '', note: '', merged: false });
+});
+test('千分位、NT$、通知物件（標題＋內文）都認得', () => {
+  assert.strictEqual(ctx.parseEsunPush({ text: '信用卡消費 1,234元通知' }, PUSH_NOW).txn.amount, 1234);
+  assert.strictEqual(ctx.parseEsunPush({ text: '信用卡消費NT$95元通知' }, PUSH_NOW).txn.amount, 95);
+  assert.strictEqual(ctx.parseEsunPush({ text: { title: '玉山銀行', body: '信用卡消費 212元通知' } }, PUSH_NOW).txn.amount, 212);
+});
+test('沿用 Apple Pay 捷徑欄位（merchant 放通知內容）也能記，Apple Pay 交易不會被誤認', () => {
+  const body = { merchant: '信用卡消費 212元通知', amount: '信用卡消費 212元通知', card: '' };
+  assert.strictEqual(ctx.looksLikeEsunPush(body), true);
+  assert.strictEqual(ctx.parseEsunPush(body, PUSH_NOW).txn.amount, 212);
+  assert.strictEqual(ctx.looksLikeEsunPush({ merchant: '全聯福利中心', amount: 'NT$212', card: '中國信託LINE Pay御璽卡' }), false);
+});
+test('外幣、小數、退款、看不懂、不是消費通知 → 不記', () => {
+  const reason = (t) => ctx.parseEsunPush({ text: t }, PUSH_NOW).reason;
+  assert.strictEqual(reason('信用卡消費 USD 20元通知'), '外幣消費，等玉山帳單入帳');
+  assert.strictEqual(reason('信用卡消費 20.5元通知'), '金額有小數，可能是外幣，等玉山帳單入帳');
+  assert.strictEqual(reason('信用卡消費 212元退款通知'), '退款或取消的通知不記');
+  assert.strictEqual(reason('信用卡消費通知'), '看不懂通知裡的金額');
+  assert.strictEqual(reason('您的帳單已出帳'), '不是信用卡消費通知');
+  assert.strictEqual(reason(''), '沒有通知內容');
+  assert.strictEqual(ctx.parseEsunPush({ text: '信用卡消費 212元通知' }, PUSH_NOW).shape, undefined); // 成功不帶 shape
+  assert.strictEqual(plain(ctx.parseEsunPush({ text: '信用卡消費 USD 20元通知' }, PUSH_NOW).shape).text.indexOf('20'), -1); // log 不含金額
+});
+test('補記時間：7 天內可以，未來、太舊、格式錯都不行', () => {
+  assert.strictEqual(ctx.parseEsunPush({ text: '信用卡消費 212元通知', date: '2026-12-19T12:05' }, PUSH_NOW).txnId, 'p_202612191205_212');
+  assert.strictEqual(ctx.parseEsunPush({ text: '信用卡消費 212元通知', date: '2026-12-19T12:30' }, PUSH_NOW).reason, '補記時間不能是未來');
+  assert.strictEqual(ctx.parseEsunPush({ text: '信用卡消費 212元通知', date: '2026-12-01T12:00' }, PUSH_NOW).reason, '補記最多往前 7 天');
+  assert.strictEqual(ctx.parseEsunPush({ text: '信用卡消費 212元通知', date: '12/19 12:05' }, PUSH_NOW).reason, '補記時間格式不對');
+});
+test('寫入前判斷：2 分鐘內重送、用＋記過、都沒有就新增', () => {
+  const txn = ctx.parseEsunPush({ text: '信用卡消費 212元通知' }, PUSH_NOW).txn;
+  const c = (id, source, date, amount, extra) => Object.assign({ id, source, date, amount, card: 'esun', merged: false }, extra || {});
+  assert.deepStrictEqual(plain(ctx.decideEsunPush(txn, [c('p1', 'push', '2026-12-19T12:07', 212)])), { result: 'duplicate', id: 'p1' });
+  assert.deepStrictEqual(plain(ctx.decideEsunPush(txn, [c('p1', 'push', '2026-12-19T11:50', 212)])), { result: 'create' }); // 隔 18 分鐘：同金額的另一筆
+  assert.deepStrictEqual(plain(ctx.decideEsunPush(txn, [c('m1', 'manual', '2026-12-19T09:00', 212)])), { result: 'manual', id: 'm1' });
+  assert.deepStrictEqual(plain(ctx.decideEsunPush(txn, [c('m1', 'manual', '2026-12-19T09:00', 212)], { m1: true })), { result: 'create' }); // 已被別則推播配過
+  assert.deepStrictEqual(plain(ctx.decideEsunPush(txn, [c('m1', 'manual', '2026-12-19T09:00', 212, { card: 'cash' })])), { result: 'create' });
+  assert.deepStrictEqual(plain(ctx.decideEsunPush(txn, [c('m1', 'manual', '2026-12-17T09:00', 212)])), { result: 'create' }); // 差超過 1 天
+});
+test('帳單匯入會配到推播記的那筆（同卡、同金額、日期差 1 天內），不會重複', () => {
+  const txn = Object.assign({ id: 'p_202612191208_212' }, ctx.parseEsunPush({ text: '信用卡消費 212元通知' }, PUSH_NOW).txn);
+  const out = plain(ctx.matchStatementRows([{ id: 's1', date: '2026-12-20', amount: 212, card: 'esun', merchant: '某某餐廳' }], [txn], {}));
+  assert.strictEqual(out[0].match, 'p_202612191208_212');
 });
 
 console.log(`\n${passed} 通過，${failed} 失敗`);

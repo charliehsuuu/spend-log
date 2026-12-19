@@ -4,6 +4,7 @@
  * 預設全部算個人消費、自動記，不問。只問兩種很少發生的（同一筆只問一次）：
  *   dept      看起來像部門開銷：配到的網購訂單裡，同一樣東西買 3 件以上 →「這是福委墊款嗎？是／不是」
  *   reconcile 對不上帳：Apple Pay、或用＋記的中信卡，超過 2 天還沒跟銀行通知信合併
+ *   fee       信用卡年費（1.11.0，2026/12/19 Charlie）：打電話給銀行通常可以免收 → 附客服電話，按「已處理」就不再出現
  * 分類「其他」不問（1.10.1，2026/12/13 Charlie：太多筆、花時間；反正算個人消費）
  * 回答過（txn.confirmed = true）就不再問。
  */
@@ -53,6 +54,23 @@
     return best;
   }
 
+  // 年費提醒（1.11.0）：卡 → 銀行和客服電話。電話抄自各家帳單上印的客服專線（2026/12/19）
+  const FEE_BANKS = {
+    ctbc: { name: '中信', tel: '02-2745-8080' }, // 中信帳單：0800-024-365 按 1 或（02）2745-8080（手機請撥）
+    esun: { name: '玉山', tel: '02-2182-1313' }, // 玉山帳單
+    fubon: { name: '富邦', tel: '02-8751-1313' }, // 富邦帳單：02-8751-1313；0800-099-799
+  };
+  const CARD_BANK = { '0564': 'ctbc', '3638': 'ctbc', esun: 'esun', fubon_card: 'fubon' };
+
+  /** 是不是信用卡年費：店名有「年費」、金額是正的（退回的年費是負的，不用提醒） */
+  function isAnnualFee(t) {
+    if (!t || !(Number(t.amount) > 0)) return false;
+    return [t.merchant, t.merchantRaw, t.emailMerchant].some((n) => norm(n).includes('年費'));
+  }
+
+  /** 年費要打給哪家銀行：{ name, tel }；卡別不明就 null */
+  const feeBank = (t) => FEE_BANKS[CARD_BANK[String(t && t.card)]] || null;
+
   const looksDept = (o) => !!o && (o.items || []).some((it) => Number(it && it.qty) >= DEPT_QTY);
 
   /** 對不上帳：Apple Pay、或 v10 之後用＋記的中信卡，超過 2 天還沒合併 */
@@ -68,12 +86,13 @@
    * @param {Object[]} txns   最近的交易（App 給最近 60 天的）
    * @param {Object|null} orders
    * @param {string} now      台灣時間 'YYYY-MM-DDTHH:mm'
-   * @return {{kind: 'dept'|'reconcile', txn: Object, order?: Object}[]}  新的在前
+   * @return {{kind: 'fee'|'dept'|'reconcile', txn: Object, order?: Object}[]}  新的在前
    */
   function questions(txns, orders, now) {
     const out = [];
     for (const t of txns || []) {
       if (!t || t.confirmed) continue;
+      if (isAnnualFee(t)) { out.push({ kind: 'fee', txn: t }); continue; }
       const isAdv = t.category === ADVANCE_CAT;
       const o = isAdv ? null : matchOrder(t, orders);
       if (o && looksDept(o)) out.push({ kind: 'dept', txn: t, order: o });
@@ -90,5 +109,5 @@
     return items.length > n ? `${s} 等 ${items.length} 樣` : s;
   }
 
-  root.SpendConfirm = { DEPT_QTY, ORDER_MATCH_MIN, MANUAL_MERGE_SINCE, CTBC_CARDS, isShop, matchOrder, looksDept, needsReconcile, questions, itemsText };
+  root.SpendConfirm = { DEPT_QTY, ORDER_MATCH_MIN, MANUAL_MERGE_SINCE, CTBC_CARDS, FEE_BANKS, isShop, matchOrder, looksDept, needsReconcile, isAnnualFee, feeBank, questions, itemsText };
 })(typeof window !== 'undefined' ? window : globalThis);

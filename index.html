@@ -169,6 +169,8 @@ input, select { font: inherit; color: inherit; font-size: 16px; }
 .cf-ask { display: flex; align-items: center; gap: 8px; margin-top: 6px; font-size: 14px; font-weight: 700; }
 .cf-ask span { flex: 1; }
 .cf-btn { padding: 6px 16px; min-height: 0; }
+.cf-acts { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 8px; margin-top: 6px; }
+.cf-acts a.cf-btn { display: inline-flex; align-items: center; justify-content: center; height: 46px; padding: 0 16px; color: inherit; text-decoration: none; }
 .tag.adv { background: #e0f3f7; color: #1d6b7a; }
 .adv-sum { font-size: 15px; font-weight: 700; margin: 2px 0 4px; }
 .adv-sum.due .num { color: #1d6b7a; }
@@ -533,7 +535,7 @@ const firebaseConfig = {
   appId: '1:833479142427:web:1d2bb46bbb4e5093065cbe',
 };
 
-const APP_VERSION = '1.10.1';
+const APP_VERSION = '1.11.0';
 const TZ = 'Asia/Taipei';
 
 const CATEGORIES = [
@@ -1419,6 +1421,16 @@ function confirmBlockHTML(qs) {
   const row = (q) => {
     const t = q.txn;
     const head = `<span>${esc(advDayLabel(t.date))} ${esc(displayName(t))} <small>${esc(cardText(t))}</small></span><span class="amt num">${money(t.amount)}</span>`;
+    if (q.kind === 'fee') {
+      const bank = SpendConfirm.feeBank(t);
+      const call = bank ? `<a class="btn cf-btn" href="tel:${esc(bank.tel.replace(/-/g, ''))}">📞 打給${esc(bank.name)}客服</a>` : '';
+      return `<li class="cf-item">
+        <div class="cf-line">${head}</div>
+        <div class="cf-why">💳 這是信用卡年費，打電話給${bank ? esc(bank.name) : '銀行'}客服，通常可以免收</div>
+        <div class="cf-acts">${call}
+          <button type="button" class="btn btn-solid cf-btn" data-fee-done="${esc(t.id)}">已處理</button></div>
+      </li>`;
+    }
     if (q.kind === 'dept') {
       return `<li class="cf-item">
         <div class="cf-line">${head}</div>
@@ -1436,6 +1448,13 @@ function confirmBlockHTML(qs) {
     <div class="bud-head"><span>🔔 請你確認</span><small>${qs.length} 筆</small></div>
     <ul class="cf-list">${qs.map(row).join('')}</ul>
   </div>`;
+}
+
+/** 年費打過電話了：按「已處理」就不再出現（1.11.0） */
+function doneFee(id) {
+  update(txnRef(id), { confirmed: true })
+    .then(() => toast('好，這筆年費不會再提醒'))
+    .catch((err) => toast('更新失敗：' + (err.code || err.message)));
 }
 
 /** 回答「這是福委墊款嗎？」 */
@@ -1863,6 +1882,9 @@ $('#cat-list').addEventListener('click', (e) => {
 $('#budget-box').addEventListener('click', (e) => {
   const ans = e.target.closest('[data-ans]');
   if (ans) { answerDept(ans.dataset.id, ans.dataset.ans === 'yes'); return; }
+  const fee = e.target.closest('[data-fee-done]');
+  if (fee) { doneFee(fee.dataset.feeDone); return; }
+  if (e.target.closest('a[href^="tel:"]')) return; // 撥號交給手機
   const id = e.target.closest('[data-id]')?.dataset.id;
   if (id) openEdit(id);
 });

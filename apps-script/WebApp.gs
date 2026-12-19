@@ -26,6 +26,7 @@ function doPost(e) {
   if (body.action === 'statement') return handleStatement_(body);
   if (body.action === 'orders') return handleImport_(body, importOrders_);
   if (body.action === 'invoices') return handleImport_(body, importInvoices_);
+  if (body.action === 'esun_push' || (!body.action && looksLikeEsunPush(body))) return handleEsunPush_(body);
 
   const parsed = parseApplePayPayload(body, taipeiNow_());
   if (!parsed.ok) {
@@ -82,6 +83,67 @@ function saveApplePayTxn_(parsed) {
   }
   const c = classifyTxn(txn.merchant, '', userRules);
   fbPut_(`users/${uid}/txns/${txnId}`, Object.assign({}, txn, { category: c.category, createdAt: { '.sv': 'timestamp' } }));
+  return { result: 'created' };
+}
+
+/**
+ * 玉山推播記帳（EsunPush.gs，Apps Script v13）：iPhone 捷徑「收到玉山銀行的通知時」送來通知文字。
+ * 回一句純文字，捷徑直接顯示：成功以「已記帳」開頭，失敗以「記帳失敗：」開頭。
+ * log 只記事件、原因、文字長相（數字換成 9），不記金額。
+ */
+function handleEsunPush_(body) {
+  const parsed = parseEsunPush(body, taipeiNow_());
+  if (!parsed.ok) {
+    console.warn(JSON.stringify({ event: 'esunpush_invalid', reason: parsed.reason, shape: parsed.shape }));
+    return textReply_('記帳失敗：' + parsed.reason);
+  }
+  const { txn } = parsed;
+  if (body.dryRun === true) {
+    return textReply_(`試跑成功（沒有寫入）：玉山卡 ${txn.amount} 元、${txn.date.replace('T', ' ')}`);
+  }
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(25 * 1000)) {
+    console.warn(JSON.stringify({ event: 'esunpush_busy' }));
+    return textReply_('記帳失敗：系統忙碌，這筆會等玉山帳單入帳');
+  }
+  try {
+    const r = saveEsunPushTxn_(parsed);
+    console.log(JSON.stringify({ event: 'esunpush_saved', result: r.result }));
+    const message = r.result === 'duplicate' ? '已記帳（之前已收到）'
+      : r.result === 'manual' ? '已記帳（之前用＋記過，沒有重複記）'
+      : `已記帳：玉山卡 ${txn.amount} 元`;
+    return textReply_(message);
+  } catch (err) {
+    console.error(JSON.stringify({ event: 'esunpush_error', reason: String((err && err.message) || err).slice(0, 300) }));
+    return textReply_('記帳失敗：寫入錯誤');
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/**
+ * 寫入一筆玉山推播交易（decideEsunPush 決定新增、重送、或已經用＋記過）。
+ * 用＋記過的那筆不動（店名、分類都照 Charlie 記的），只記在 meta/pushMatched，重送時不會再新增。
+ * @return {{result: 'created' | 'duplicate' | 'manual'}}
+ */
+function saveEsunPushTxn_(parsed) {
+  const { uid } = getSettings_();
+  const { txnId, txn } = parsed;
+  if (fbExists_(`users/${uid}/txns/${txnId}`) || fbExists_(`users/${uid}/meta/pushMatched/${txnId}`)) {
+    return { result: 'duplicate' };
+  }
+  const win = ESUN_PUSH_MANUAL_MIN;
+  const candidates = fbTxnsBetween_(uid, shiftMinutes(txn.date, -win), shiftMinutes(txn.date, win));
+  const matched = fbGet_(`users/${uid}/meta/pushMatched`) || {};
+  const usedManual = {};
+  Object.keys(matched).forEach((k) => { usedManual[matched[k]] = true; });
+  const d = decideEsunPush(txn, candidates, usedManual);
+  if (d.result === 'duplicate') return { result: 'duplicate' };
+  if (d.result === 'manual') {
+    fbPut_(`users/${uid}/meta/pushMatched/${txnId}`, d.id);
+    return { result: 'manual' };
+  }
+  fbPut_(`users/${uid}/txns/${txnId}`, Object.assign({}, txn, { createdAt: { '.sv': 'timestamp' } }));
   return { result: 'created' };
 }
 

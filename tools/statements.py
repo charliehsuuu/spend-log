@@ -364,7 +364,9 @@ def show(st, server=None):
         tag = f"［{label}］" if server else ''
         cat = f"　{r.get('category', '')}" if server else ''
         fee = f"（含手續費 {r['fee']}）" if r.get('fee') else ''
-        print(f"  {tag}{r['date']}  {r['amount']:>7,}  {r.get('name') or r['merchant']}{fee}{cat}")
+        name = r.get('name') or r['merchant']
+        flag = '　⚠️ 年費：提醒 Charlie 打給銀行客服要求免收' if '年費' in name and r['amount'] > 0 else ''
+        print(f"  {tag}{r['date']}  {r['amount']:>7,}  {name}{fee}{cat}{flag}")
     total = sum(r['amount'] for r in st['rows'])
     if st.get('statementTotal') is not None:
         ok = total == st['statementTotal']
