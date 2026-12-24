@@ -7,7 +7,7 @@ const vm = require('vm');
 const assert = require('assert');
 
 const ctx = vm.createContext({ console });
-for (const f of ['Parser.gs', 'SenderCheck.gs', 'Classify.gs', 'ApplePay.gs', 'Merge.gs', 'Recurring.gs', 'Statement.gs', 'Orders.gs', 'Invoices.gs', 'EsunPush.gs', 'BankPush.gs']) {
+for (const f of ['Parser.gs', 'SenderCheck.gs', 'Classify.gs', 'ApplePay.gs', 'Merge.gs', 'Recurring.gs', 'Statement.gs', 'Orders.gs', 'Invoices.gs', 'EsunPush.gs', 'BankPush.gs', 'Metro.gs']) {
   vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'apps-script', f), 'utf8'), ctx, { filename: f });
 }
 // App 的花費提醒計算（第 4 階段）
@@ -227,6 +227,18 @@ test('店名：濾掉控制字元、零寬與雙向文字控制字元，限制 1
   assert.strictEqual(AP({ merchant: '   ', amount: '1', card: 'x' }).ok, false);
   assert.strictEqual(AP({ merchant: { a: 1 }, amount: '1', card: 'x' }).ok, false);
   assert.strictEqual(plain(parseApplePayPayload(null, NOW)).ok, false);
+});
+test('沒有店名（捷運進出站）：不記成消費，留下有沒有金額的紀錄', () => {
+  const noAmt = AP({ merchant: '', amount: '', card: '中國信託LINE Pay御璽卡' });
+  assert.strictEqual(noAmt.ok, false);
+  assert.strictEqual(noAmt.txn, undefined);
+  assert.deepStrictEqual(noAmt.tap, { at: NOW, card: '0564', cardName: '中國信託LINE Pay御璽卡', hasAmount: false, amount: 0, amountRaw: '', amountType: 'string' });
+  const amt = AP({ amount: 'NT$30.00', card: 'LINE Pay' }).tap;
+  assert.deepStrictEqual([amt.hasAmount, amt.amount, amt.amountRaw], [true, 30, 'NT$30.00']);
+  assert.strictEqual(AP({ merchant: '', amount: 'NT$0', card: 'x' }).tap.hasAmount, false); // 0 元不算有金額
+  assert.strictEqual(AP({ merchant: '', card: 'x' }).tap.amountType, 'undefined');
+  assert.strictEqual(AP({ merchant: '', amount: null, card: 'x' }).tap.amountType, 'null');
+  assert.strictEqual(AP({ merchant: 'A', amount: 'abc', card: 'x' }).tap, undefined); // 有店名、金額看不懂 → 照舊算失敗
 });
 test('收到時間格式不對 → 不收', () => {
   assert.strictEqual(plain(parseApplePayPayload({ merchant: 'A', amount: '1' }, '2026/12/01 12:30')).ok, false);
@@ -974,6 +986,201 @@ test('待對帳：中信通知超過 2 天沒對上才問；玉山、國泰的�
   assert.strictEqual(CF.needsReconcile({ source: 'applepay', card: '3040', date: '2026-12-19T16:39', merged: false }, now), false);
   assert.strictEqual(CF.needsReconcile({ source: 'applepay', card: '0564', date: '2026-12-19T16:39', merged: false }, now), true);
   assert.strictEqual(CF.needsReconcile({ source: 'applepay', card: 'unknown', date: '2026-12-19T16:39', merged: false }, now), true);
+});
+
+// ---------- 捷運即時記帳（v18）：用假的 Firebase、Gmail 跑整條流程 ----------
+console.log('Metro');
+function metroWorld(txns, keywords) {
+  const db = { users: { U: { txns: txns || {}, meta: {} } } };
+  const parts = (p) => p.split('/').filter(Boolean);
+  const get = (p) => parts(p).reduce((o, k) => (o === undefined || o === null ? undefined : o[k]), db);
+  const set = (p, v) => {
+    const ks = parts(p); const last = ks.pop();
+    const o = ks.reduce((x, k) => (x[k] = x[k] || {}), db);
+    if (v === null) delete o[last]; else o[last] = JSON.parse(JSON.stringify(v));
+  };
+  const w = vm.createContext({
+    console: { log() {}, warn() {}, error(m) { throw new Error(m); } },
+    LockService: { getScriptLock: () => ({ tryLock: () => true, releaseLock() {} }) },
+    PropertiesService: { getScriptProperties: () => ({ getProperty: () => 'T'.repeat(32) }) },
+    ContentService: { createTextOutput: (t) => ({ t, setMimeType() { return this; } }), MimeType: {} },
+    Utilities: { formatDate: () => String(++w.n) }, n: 0,
+  });
+  for (const f of ['Config.gs', 'Parser.gs', 'SenderCheck.gs', 'Classify.gs', 'ApplePay.gs', 'Merge.gs', 'Recurring.gs', 'Statement.gs', 'EsunPush.gs', 'BankPush.gs', 'Metro.gs', 'GmailImport.gs', 'WebApp.gs']) {
+    vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'apps-script', f), 'utf8'), w, { filename: f });
+  }
+  if (keywords) w.DEFAULT_KEYWORDS = keywords;
+  Object.assign(w, {
+    getSettings_: () => ({ uid: 'U' }), loadUserRules_: () => [], taipeiNow_: () => w.now,
+    fbGet_: (p) => (get(p) === undefined ? null : JSON.parse(JSON.stringify(get(p)))),
+    fbExists_: (p) => get(p) !== undefined,
+    fbPut_: set, fbPatch_: (base, u) => Object.keys(u).forEach((k) => set(`${base}/${k}`, u[k])),
+    fbTxnsBetween_: (uid, a, b) => Object.entries(get('users/U/txns') || {}).filter(([, t]) => t.date >= a && t.date <= b).map(([id, t]) => ({ id, ...t })),
+    verifyCtbcSender: () => ({ ok: true }), addLabel_() {}, extractHtml_: () => w.html,
+    Gmail: { Users: { Messages: { get: () => ({ payload: { headers: [] } }) } } },
+  });
+  const post = (now, body) => { w.now = now; return w.doPost({ postData: { contents: JSON.stringify({ token: 'T'.repeat(32), ...body }) } }).t; };
+  return {
+    db: db.users.U,
+    tap: (now, amount) => post(now, { merchant: '', amount, card: '中國信託LINE Pay御璽卡' }),
+    shop: (now, merchant, amount) => post(now, { merchant, amount, card: '中國信託LINE Pay御璽卡' }),
+    push: (now, n) => post(now, { text: `【刷卡通知】您於 ${now.slice(0, 10).replace(/-/g, '/')} ${now.slice(11)} 中信卡消費$${n}元 (正卡)` }),
+    esun: (now, n) => post(now, { text: `信用卡消費 ${n}元通知` }),
+    statement: (rows, dryRun, bank) => JSON.parse(post('2026-12-31T12:00', { action: 'statement', bank: bank || 'ctbc', month: '2026-12', rows, dryRun })),
+    email: (id, rows) => {
+      w.html = mail(rows.map(([d, n, m, ty]) => ['LINE Pay信用卡<br>(正卡)', '0564', d.slice(0, 10).replace(/-/g, '/') + '<br>' + d.slice(11), ` $${n} 元 `, m, ty || '交通汽修/停車<br>實體卡交易']));
+      w.processMessage_(id, { uid: 'U', labelIds: {}, userRules: [], unknownTypes: {}, dryRun: false, stats: { rows: 0, existed: 0, merged: 0, imported: 0, byCategory: {}, classifiedBy: {} } });
+    },
+    list: () => Object.values(db.users.U.txns),
+    sum: () => Object.values(db.users.U.txns).reduce((s, t) => s + t.amount, 0),
+  };
+}
+const MRT = '臺北大眾捷運股份有限公';
+test('捷運：進站沒金額、出站有金額 → 出站當下就記', () => {
+  const w = metroWorld();
+  assert.strictEqual(w.tap('2026-12-24T08:28', ''), '已感應，等中信通知記帳');
+  assert.strictEqual(w.tap('2026-12-24T08:50', 'NT$30.00'), '已記帳：台北捷運 30 元');
+  const [t] = w.list();
+  assert.deepStrictEqual([w.list().length, t.merchant, t.category, t.date, t.amount, t.card, t.source], [1, '台北捷運', '交通', '2026-12-24T08:50', 30, '0564', 'applepay']);
+});
+test('捷運：進站、出站都有金額 → 一趟只記一次，用出站的金額；下一趟另外記', () => {
+  const w = metroWorld();
+  w.tap('2026-12-24T08:28', 'NT$20'); w.tap('2026-12-24T08:50', 'NT$30');
+  assert.deepStrictEqual(w.list().map((t) => [t.date, t.amount]), [['2026-12-24T08:50', 30]]);
+  w.tap('2026-12-24T09:30', 'NT$20'); w.tap('2026-12-24T09:50', 'NT$25');
+  assert.deepStrictEqual([w.list().length, w.sum()], [2, 55]);
+});
+test('捷運：兩次都沒金額 → 不記；隔天通知信照舊記一筆', () => {
+  const w = metroWorld();
+  w.tap('2026-12-24T08:28', ''); w.tap('2026-12-24T08:50', '');
+  assert.strictEqual(w.list().length, 0);
+  w.email('m', [['2026-12-25T02:12', 30, MRT]]);
+  assert.deepStrictEqual([w.list().length, w.sum(), w.list()[0].category !== undefined], [1, 30, true]);
+});
+test('捷運：隔天中信合成一筆、金額一樣 → 不新增；同一封信重跑也不變', () => {
+  const w = metroWorld();
+  w.tap('2026-12-24T08:28', ''); w.tap('2026-12-24T08:50', '30'); w.tap('2026-12-25T00:10', ''); w.tap('2026-12-25T00:30', '30');
+  w.tap('2026-12-25T08:00', ''); w.tap('2026-12-25T08:20', '25'); // 隔天早上的車資不能被配走
+  for (let i = 0; i < 2; i++) w.email('m', [['2026-12-25T02:12', 60, MRT]]);
+  assert.deepStrictEqual([w.list().length, w.sum()], [3, 85]);
+  assert.deepStrictEqual(w.list().map((t) => t.merged), [true, true, false]);
+});
+test('捷運：金額不同 → 以中信為準，只補差額（多退少補）', () => {
+  for (const bank of [60, 20]) {
+    const w = metroWorld();
+    w.tap('2026-12-24T08:28', ''); w.tap('2026-12-24T08:50', '30');
+    w.email('m', [['2026-12-25T02:12', bank, MRT]]);
+    assert.deepStrictEqual([w.list().length, w.sum()], [2, bank]);
+    assert.match(w.list()[1].note, new RegExp(`中信入帳 ${bank} 元，當下記了 30 元`));
+  }
+});
+test('捷運：凌晨刷卡通知也不重複（金額一樣、不一樣都是）', () => {
+  const same = metroWorld();
+  same.tap('2026-12-24T08:28', ''); same.tap('2026-12-24T08:50', '30');
+  assert.match(same.push('2026-12-25T02:12', 30), /捷運車資出站時已經記了/);
+  same.email('m', [['2026-12-25T02:12', 30, MRT]]);
+  assert.deepStrictEqual([same.list().length, same.sum()], [1, 30]);
+  const diff = metroWorld();
+  diff.tap('2026-12-24T08:28', ''); diff.tap('2026-12-24T08:50', '30');
+  diff.push('2026-12-25T02:12', 60);
+  diff.email('m', [['2026-12-25T02:12', 60, MRT]]);
+  assert.strictEqual(diff.sum(), 60);
+});
+test('捷運：帳單匯入不重複；通知信沒來就用帳單核對', () => {
+  const rows = [{ date: '2026-12-25', amount: 60, merchant: MRT + ' A', card: '0564' }];
+  const w = metroWorld();
+  w.tap('2026-12-24T08:50', '30'); w.tap('2026-12-24T18:50', '30');
+  w.email('m', [['2026-12-25T02:12', 60, MRT]]);
+  let r = w.statement(rows);
+  assert.deepStrictEqual([r.ok, r.rows[0].status, w.sum()], [true, 'matched', 60], JSON.stringify(r));
+  const n = metroWorld();
+  n.tap('2026-12-24T08:50', '30'); n.tap('2026-12-24T18:50', '30');
+  r = n.statement(rows); assert.strictEqual(r.ok, true);
+  assert.deepStrictEqual([n.list().length, n.sum()], [2, 60]);
+  n.statement(rows);
+  assert.strictEqual(n.sum(), 60);
+});
+test('捷運：沒有店名但其實是買東西 → 不重複，店名改成銀行的', () => {
+  const a = metroWorld(); // 刷卡通知先到
+  a.push('2026-12-24T08:50', 85); a.tap('2026-12-24T08:51', '85');
+  assert.strictEqual(a.list().length, 1);
+  const b = metroWorld(); // 感應先到
+  b.tap('2026-12-24T08:50', '85'); b.push('2026-12-24T08:51', 85);
+  b.email('m', [['2026-12-24T08:51', 85, '測試早餐店', '餐飲美食<br>實體卡交易']]);
+  assert.deepStrictEqual([b.list().length, b.list()[0].merchant, b.list()[0].category, b.list()[0].transit], [1, '測試早餐店', '餐飲', undefined]);
+});
+test('捷運：一般有店名的 Apple Pay 不受影響', () => {
+  const w = metroWorld();
+  assert.strictEqual(w.shop('2026-12-24T08:50', '測試店', 'NT$85'), '已記帳');
+  w.push('2026-12-24T08:50', 85); w.email('m', [['2026-12-24T08:50', 85, '測試店公司', '餐飲美食<br>實體卡交易']]);
+  assert.deepStrictEqual([w.list().length, w.list()[0].merchant, w.list()[0].merged], [1, '測試店', true]);
+});
+
+// ---------- v19：店名、分類補齊 ----------
+console.log('Names v19');
+const KW = { '餐飲': ['統一超商'], '日用': ['小北百貨'], '購物': ['百貨'], '交通': ['捷運'], '數位／訂閱': ['ANTHROPIC'] };
+test('凌晨 2 點多的中信扣款沒有店名 → 當下就記「台北捷運・交通」；隔天通知信確認後拿掉記號', () => {
+  const w = metroWorld(null, KW);
+  assert.strictEqual(w.push('2026-12-24T02:12', 140), '已記帳：台北捷運 140 元');
+  assert.deepStrictEqual([w.list()[0].merchant, w.list()[0].category, w.list()[0].metroGuess], ['台北捷運', '交通', true]);
+  w.email('m', [['2026-12-24T02:12', 140, MRT]]);
+  const t = w.list()[0];
+  assert.deepStrictEqual([w.list().length, t.merchant, t.category, t.card, t.merged, t.metroGuess], [1, '台北捷運', '交通', '0564', true, undefined]);
+});
+test('猜錯了：隔天通知信不是捷運 → 店名、分類改成銀行的', () => {
+  const w = metroWorld(null, KW);
+  w.push('2026-12-24T02:40', 85);
+  w.email('m', [['2026-12-24T02:40', 85, '統一超商測試店', '生活繳費/外送/電商<br>行動支付']]);
+  assert.deepStrictEqual([w.list().length, w.list()[0].merchant, w.list()[0].category], [1, '統一超商測試店', '餐飲']);
+  const x = metroWorld(null, KW);
+  x.push('2026-12-24T02:40', 85);
+  x.email('m', [['2026-12-24T02:40', 85, '看不出來的店', '生活繳費/外送/電商<br>行動支付']]);
+  assert.strictEqual(x.list()[0].category, '其他');
+});
+test('猜捷運只限凌晨 2 點；Charlie 改過的店名、分類不蓋掉', () => {
+  const w = metroWorld(null, KW);
+  w.push('2026-12-24T01:59', 30); w.push('2026-12-24T03:00', 31);
+  assert.ok(w.list().every((t) => t.merchant === '' && t.category === '其他' && !t.metroGuess));
+  const e = metroWorld(null, KW);
+  e.push('2026-12-24T02:12', 140);
+  Object.assign(e.list()[0], { merchant: '宵夜', category: '餐飲' });
+  e.email('m', [['2026-12-24T02:12', 140, MRT]]);
+  assert.deepStrictEqual([e.list()[0].merchant, e.list()[0].category, e.list()[0].metroGuess], ['宵夜', '餐飲', undefined]);
+});
+test('猜的捷運跟出站當下記的車資金額不同 → 照舊核對，不會多算', () => {
+  const w = metroWorld(null, KW);
+  w.tap('2026-12-24T08:28', ''); w.tap('2026-12-24T08:50', '30');
+  w.push('2026-12-25T02:12', 60);
+  w.email('m', [['2026-12-25T02:12', 60, MRT]]);
+  assert.strictEqual(w.sum(), 60);
+});
+test('Apple Pay 只有英文店名、銀行寫了中文店名 → 店名、分類用銀行的', () => {
+  const w = metroWorld(null, KW);
+  w.shop('2026-12-22T17:16', 'Show Ba', 'NT$99'); w.shop('2026-12-24T15:19', 'President', 'NT$2');
+  w.email('m', [['2026-12-22T17:16', 99, '小北百貨－測試店', '居家/修繕/3C家電<br>行動支付'], ['2026-12-24T15:19', 2, '統一超商－測試', '生活繳費/外送/電商<br>行動支付']]);
+  assert.deepStrictEqual(w.list().map((t) => [t.merchant, t.merchantRaw, t.category]), [['小北百貨－測試店', 'Show Ba', '日用'], ['統一超商－測試', 'President', '餐飲']]);
+});
+test('銀行店名看不出來（遮住、暫無商店資訊、LINE Pay）→ 保留 Apple Pay 的；改過的店名、分類不動', () => {
+  for (const n of ['暫無商店資訊', '連支＊餐廳', 'ＬＩＮＥ　Ｐａｙ', '', '安心食品服務股份有限公']) assert.strictEqual(ctx.preferBankName('Cashbox', n), false, n);
+  const w = metroWorld(null, KW);
+  w.shop('2026-12-22T17:16', 'Show Ba', 'NT$99');
+  Object.assign(w.list()[0], { merchant: '買拖把', category: '特殊' });
+  w.email('m', [['2026-12-22T17:16', 99, '小北百貨－測試店', '居家/修繕/3C家電<br>行動支付']]);
+  assert.deepStrictEqual([w.list()[0].merchant, w.list()[0].category], ['買拖把', '特殊']);
+  // 自訂規則是照 Apple Pay 店名設的 → 比銀行店名的關鍵字優先
+  assert.strictEqual(ctx.classifyMerged('Show Ba', '小北百貨－測試店', '', [{ keyword: 'Show Ba', category: '購物' }], KW).category, '購物');
+});
+test('玉山通知「店名待補」→ 帳單匯入時補店名、分類；試跑不寫；改過的不動；不會多一筆', () => {
+  const w = metroWorld(null, KW);
+  w.esun('2026-12-22T00:54', 348); w.esun('2026-12-22T13:33', 355);
+  w.list()[1].merchant = '我自己寫的';
+  const rows = [{ date: '2026-12-22', amount: 348, merchant: 'ANTHROPIC' }, { date: '2026-12-22', amount: 355, merchant: 'ANTHROPIC' }];
+  w.statement(rows, true, 'esun');
+  assert.strictEqual(w.list()[0].merchant, '');
+  const r = w.statement(rows, false, 'esun');
+  assert.deepStrictEqual(r.rows.map((x) => x.status), ['matched', 'matched'], JSON.stringify(r));
+  assert.deepStrictEqual(w.list().map((t) => [t.merchant, t.category, t.source]), [['ANTHROPIC', '數位／訂閱', 'push'], ['我自己寫的', '其他', 'push']]);
+  assert.strictEqual(w.sum(), 703);
 });
 
 console.log(`\n${passed} 通過，${failed} 失敗`);

@@ -46,9 +46,37 @@ function findMergeCandidate(target, candidates, wantSource, windowMin, usedIds) 
   return best;
 }
 
+/** 銀行寫的店名看得出是哪一家嗎？（遮住的「連支＊餐廳」、「暫無商店資訊」、只寫 LINE Pay 的不算） */
+function bankNameUseful(name) {
+  const s = String(name || '').normalize('NFKC').trim();
+  return !!s && !/[＊*]/.test(s) && !/暫無商店資訊/.test(s) && !/^line\s*pay$/i.test(s);
+}
+
 /**
- * 信件列併進既有的 Apple Pay 交易：店名保留 Apple Pay 的，補上銀行資訊。
- * 分類原本是「其他」才換成 reclassified（Apple Pay 店名＋銀行商店類型重新分類的結果）。
+ * 兩個店名要顯示哪一個：銀行寫了中文店名、Apple Pay 只有英文（Show Ba、President）→ 用銀行的。
+ * 銀行寫的是公司登記名稱（例：Mos → 安心食品服務股份有限公）反而更難懂 → 保留 Apple Pay 的（分類照樣參考）。
+ */
+function preferBankName(applePayName, bankName) {
+  const zh = /[\u4e00-\u9fff]/;
+  return bankNameUseful(bankName) && !/有限公/.test(bankName) && zh.test(bankName) && !zh.test(String(applePayName || ''));
+}
+
+/**
+ * v19：Apple Pay 和銀行的店名都拿來分類，取比較可靠的（自訂規則 > 關鍵字 > 商店類型）；一樣可靠用銀行的。
+ * 回傳格式跟 classifyTxn 一樣。
+ */
+function classifyMerged(applePayName, bankName, storeType, userRules, defaultKeywords) {
+  const rank = { user: 3, default: 2, storeType: 1, none: 0 };
+  const a = classifyTxn(applePayName, storeType, userRules, defaultKeywords);
+  if (!bankNameUseful(bankName)) return a;
+  const b = classifyTxn(bankName, storeType, userRules, defaultKeywords);
+  return rank[a.by] > rank[b.by] ? a : b;
+}
+
+/**
+ * 信件列併進既有的 Apple Pay 交易：補上銀行資訊。
+ * 店名保留 Apple Pay 的；銀行有中文店名、Apple Pay 只有英文時改用銀行的（v19），在 App 改過店名的不動。
+ * 分類原本是「其他」才換成 reclassified（classifyMerged 的結果）。
  */
 function mergePatchForApplePay(applePayTxn, emailRow, emailMsgId, reclassified) {
   const patch = {
@@ -58,6 +86,7 @@ function mergePatchForApplePay(applePayTxn, emailRow, emailMsgId, reclassified) 
     emailMerchant: emailRow.merchant || '',
     merged: true,
   };
+  if (applePayTxn.merchant === applePayTxn.merchantRaw && preferBankName(applePayTxn.merchant, emailRow.merchant)) patch.merchant = emailRow.merchant;
   if (applePayTxn.category === '其他' && reclassified && reclassified !== '其他') patch.category = reclassified;
   return patch;
 }
@@ -78,12 +107,14 @@ function mergePatchForManual(manualTxn, emailRow, emailMsgId) {
 
 /**
  * Apple Pay 晚到、併進既有的 Email 交易：店名換成 Apple Pay 的，銀行店名移到 emailMerchant。
+ * 銀行有中文店名、Apple Pay 只有英文 → 顯示銀行的（v19，跟 mergePatchForApplePay 一致）。
  */
 function mergePatchForEmail(emailTxn, applePayTxn, reclassified) {
+  const bankName = emailTxn.merchantRaw || emailTxn.merchant || '';
   const patch = {
-    merchant: applePayTxn.merchant,
+    merchant: preferBankName(applePayTxn.merchant, bankName) ? bankName : applePayTxn.merchant,
     merchantRaw: applePayTxn.merchant,
-    emailMerchant: emailTxn.merchantRaw || emailTxn.merchant || '',
+    emailMerchant: bankName,
     merged: true,
   };
   if (emailTxn.category === '其他' && reclassified && reclassified !== '其他') patch.category = reclassified;

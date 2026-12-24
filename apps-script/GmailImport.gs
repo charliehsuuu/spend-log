@@ -120,13 +120,28 @@ function processMessage_(id, ctx) {
       return;
     }
 
-    // 找得到同卡、同金額、10 分鐘內、還沒合併的 Apple Pay 交易 → 併進那筆（店名保留 Apple Pay 的）
+    // v18：中信的捷運入帳（一天合成一筆）→ 跟出站當下記的車資核對，不重複記（Metro.gs）
+    const metro = isMetroMerchant(row.merchant) ? settleMetro({ date: row.date, amount: row.amount, card: row.last4 }, candidates, used) : null;
+    if (metro) {
+      metro.ids.forEach((x) => { used[x] = true; });
+      const night = findMergeCandidate({ date: row.date, amount: row.amount, card: 'ctbc' }, candidates, 'push', win, used);
+      if (night) used[night.id] = true;
+      Object.assign(updates, metroSettleUpdates(metro, {
+        id: txnId, date: row.date, amount: row.amount, card: row.last4, merchant: row.merchant, storeType: row.storeType, txnType: row.txnType, emailMsgId: id,
+      }, night && night.id));
+      updates[`meta/mergedEmailRows/${txnId}`] = metro.ids[0];
+      ctx.stats.merged++;
+      return;
+    }
+
+    // 找得到同卡、同金額、10 分鐘內、還沒合併的 Apple Pay 交易 → 併進那筆（銀行有中文店名就用銀行的，v19）
     const ap = findMergeCandidate({ date: row.date, amount: row.amount, card: row.last4 }, candidates, 'applepay', win, used);
     if (ap) {
       used[ap.id] = true;
-      const c = classifyTxn(ap.merchant, row.storeType, ctx.userRules);
+      const c = classifyMerged(ap.merchant, row.merchant, row.storeType, ctx.userRules);
       if (c.unknownStoreType) ctx.unknownTypes[toFirebaseKey(row.storeType)] = true;
       const patch = mergePatchForApplePay(ap, row, id, c.category);
+      if (ap.transit) Object.assign(patch, notMetroPatch(ap, row, classifyTxn(row.merchant, row.storeType, ctx.userRules).category));
       Object.keys(patch).forEach((k) => { updates[`txns/${ap.id}/${k}`] = patch[k]; });
       updates[`meta/mergedEmailRows/${txnId}`] = ap.id;
       ctx.stats.merged++;

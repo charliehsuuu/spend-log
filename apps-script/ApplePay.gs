@@ -7,6 +7,7 @@
  * @param {string} now   Apps Script 收到資料的時間 'YYYY-MM-DDTHH:mm'（台灣時間）；捷徑傳的時間一律不用
  * @return {{ok: true, txnId: string, txn: Object} | {ok: false, reason: string, shape: Object}}
  *   shape 只描述欄位「長相」（型別、數字換成 9），寫 log 用，不含店名與金額
+ *   沒有店名時多一個 tap（v17，見 tapRecord_），由 Metro.gs 決定要不要記
  */
 function parseApplePayPayload(body, now) {
   const b = body && typeof body === 'object' ? body : {};
@@ -15,7 +16,7 @@ function parseApplePayPayload(body, now) {
 
   if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(String(now))) return fail('時間格式不對');
   const merchant = cleanText_(b.merchant, 100);
-  if (!merchant) return fail('沒有店名');
+  if (!merchant) return Object.assign(fail('沒有店名'), { tap: tapRecord_(b, now) });
   const amt = parseTwdAmount_(b.amount);
   if (amt.foreign) return fail('外幣消費，等銀行通知信入帳');
   if (!Number.isFinite(amt.value) || amt.value === 0) return fail('金額無法辨識');
@@ -40,6 +41,26 @@ function parseApplePayPayload(body, now) {
       note: '',
       merged: false,
     },
+  };
+}
+
+/**
+ * 沒有店名的感應（v17，2026/12/24 Charlie）：捷運進站、出站。有金額就當下記帳（v18，Metro.gs），
+ * 每次都把「哪張卡、有沒有金額」留在 meta/noMerchantTaps。
+ * hasAmount：有認得出來、不是 0 的台幣金額；amountRaw：捷徑送來的金額原文（最多 40 字），沒送就是空字串
+ */
+function tapRecord_(b, now) {
+  const amt = parseTwdAmount_(b.amount);
+  const hasAmount = !amt.foreign && Number.isFinite(amt.value) && amt.value !== 0;
+  const cardName = cleanText_(b.card, 60);
+  return {
+    at: now,
+    card: cardFromName(cardName),
+    cardName,
+    hasAmount,
+    amount: hasAmount ? amt.value : 0,
+    amountRaw: cleanText_(b.amount, 40),
+    amountType: b.amount === null ? 'null' : typeof b.amount,
   };
 }
 

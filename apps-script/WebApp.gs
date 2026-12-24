@@ -1,10 +1,10 @@
 /**
  * Apple Pay 捷徑的接收端（SPEC 第 5 節）。部署成網頁應用程式：以 Charlie 身分執行、存取權「所有人」。
  * - 擋人靠 SHORTCUT_SECRET（指令碼屬性）；這支程式不碰 Gmail，只寫 Firebase。
- * - 回覆是一句純文字（例如「已記帳」「記帳失敗：沒有店名」），捷徑直接把它放進通知。
+ * - 回覆是一句純文字（例如「已記帳」「記帳失敗：驗證失敗」），捷徑直接把它放進通知。
  *   iOS 27 的捷徑讀不出 JSON 裡的欄位，所以不回 JSON（2026/12/01 實測）。
  * - Apps Script 網頁應用程式無法設定 HTTP 狀態碼：成功失敗都回 200。
- *   成功的句子以「已記帳」開頭，失敗的以「記帳失敗：」開頭。
+ *   成功的句子以「已記帳」開頭，失敗的以「記帳失敗：」開頭。沒有店名的感應（捷運）沒送金額時回「已感應，等中信通知記帳」（v17、v18）。
  * - log 只記事件和原因，不記 token、店名、金額。
  * - body.action === 'orders'／'invoices'：讀網購訂單信（Orders.gs）、電子發票信（Invoices.gs），Claude 在 Mac 上試跑用；回 JSON，不含品項名稱。
  * - body.action === 'statement'：信用卡帳單匯入（Statement.gs，SPEC 第 4.2 節），由 Claude 在 Mac 上送，一樣要 token。
@@ -32,6 +32,7 @@ function doPost(e) {
   }
 
   const parsed = parseApplePayPayload(body, taipeiNow_());
+  if (!parsed.ok && parsed.tap) return handleNoMerchantTap_(parsed.tap, body.dryRun === true);
   if (!parsed.ok) {
     console.warn(JSON.stringify({ event: 'applepay_invalid', reason: parsed.reason, shape: parsed.shape }));
     return textReply_('記帳失敗：' + parsed.reason);
@@ -59,6 +60,47 @@ function doPost(e) {
 }
 
 /**
+ * 沒有店名的感應（捷運進出站）：有金額就當下記一筆「台北捷運」（v18，Metro.gs），沒有金額就等中信通知信。
+ * 每次感應都在 meta/noMerchantTaps 留紀錄（ApplePay.gs tapRecord_），meta/metroLast 記上一次感應，用來分進站、出站。
+ */
+function handleNoMerchantTap_(tap, dryRun) {
+  if (dryRun) return textReply_('試跑成功（沒有寫入）：沒有店名，' + (tap.hasAmount ? '有金額' : '沒有金額'));
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(25 * 1000)) {
+    console.warn(JSON.stringify({ event: 'applepay_tap_busy' }));
+    return textReply_('已感應，等中信通知記帳');
+  }
+  try {
+    const { uid } = getSettings_();
+    const key = Utilities.formatDate(new Date(), 'Asia/Taipei', 'yyyyMMddHHmmssSSS');
+    const last = fbGet_(`users/${uid}/meta/metroLast`);
+    const candidates = tap.hasAmount ? fbTxnsBetween_(uid, shiftMinutes(tap.at, -METRO_TRIP_MIN), shiftMinutes(tap.at, PUSH_SAME_MIN)) : [];
+    const d = decideMetroTap(tap, last, candidates);
+    const updates = {};
+    let txnId = '';
+    if (d.action === 'create') {
+      txnId = `a_${tap.at.replace(/[-T:]/g, '')}_${tap.amount}_${tap.card}`;
+      if (!fbExists_(`users/${uid}/txns/${txnId}`)) updates[`txns/${txnId}`] = Object.assign(metroTxn(tap), { createdAt: { '.sv': 'timestamp' } });
+    } else if (d.action === 'replace') {
+      txnId = d.id;
+      updates[`txns/${txnId}/amount`] = tap.amount;
+      updates[`txns/${txnId}/date`] = tap.at;
+    }
+    updates[`meta/noMerchantTaps/${key}`] = Object.assign({}, tap, { role: d.role, action: d.action });
+    updates['meta/metroLast'] = { at: tap.at, card: tap.card, role: d.role, txnId };
+    fbPatch_(`users/${uid}`, updates); // 一次寫入，不會只寫一半
+    console.log(JSON.stringify({ event: 'applepay_tap', card: tap.card, hasAmount: tap.hasAmount, action: d.action }));
+    if (d.action === 'create' || d.action === 'replace') return textReply_(`已記帳：${METRO_NAME} ${tap.amount} 元`);
+    if (d.action === 'push') return textReply_('已記帳（刷卡通知已經記了，沒有重複）');
+  } catch (err) {
+    console.error(JSON.stringify({ event: 'applepay_tap_error', reason: String((err && err.message) || err).slice(0, 300) }));
+  } finally {
+    lock.releaseLock();
+  }
+  return textReply_('已感應，等中信通知記帳');
+}
+
+/**
  * 寫入一筆 Apple Pay 交易。
  * - 同一個 txnId 已存在（或已併進 Email 筆）→ duplicate，不重複寫
  * - 少見的反方向：信件已先入帳 → 併進那筆 Email 交易（SPEC 第 6 節）
@@ -77,7 +119,7 @@ function saveApplePayTxn_(parsed) {
   const candidates = txn.card === 'unknown' ? [] : fbTxnsBetween_(uid, shiftMinutes(txn.date, -win), shiftMinutes(txn.date, win));
   const email = findMergeCandidate(txn, candidates, 'email', win);
   if (email) {
-    const c = classifyTxn(txn.merchant, email.storeType, userRules);
+    const c = classifyMerged(txn.merchant, email.merchantRaw || email.merchant, email.storeType, userRules);
     const patch = mergePatchForEmail(email, txn, c.category);
     const updates = {};
     Object.keys(patch).forEach((k) => { updates[`txns/${email.id}/${k}`] = patch[k]; });
@@ -191,8 +233,10 @@ function handleBankPush_(body) {
     console.log(JSON.stringify({ event: 'bankpush_saved', kind, result: r.result }));
     const message = r.result === 'duplicate' ? '已記帳（之前已收到）'
       : r.result === 'applepay' ? '已記帳（Apple Pay 已經記了，沒有重複）'
+      : r.result === 'metro' ? '已記帳（捷運車資出站時已經記了，沒有重複）'
       : r.result === 'email' ? '已記帳（銀行通知信已經記了，沒有重複）'
       : r.result === 'manual' ? '已記帳（之前用＋記過，沒有重複記）'
+      : r.result === 'metroGuess' ? `已記帳：台北捷運 ${txn.amount} 元`
       : `已記帳：${label} ${txn.amount} 元`;
     return textReply_(message);
   } catch (err) {
@@ -206,7 +250,7 @@ function handleBankPush_(body) {
 /**
  * 寫入一筆刷卡通知交易（decideBankPush 決定新增、或已經有同一筆）。
  * 已經有的那筆不動，只記在 meta/pushMatched（通知 id → 那筆的 id），重送時不會再新增。
- * @return {{result: 'created' | 'duplicate' | 'applepay' | 'email' | 'manual'}}
+ * @return {{result: 'created' | 'metroGuess' | 'duplicate' | 'metro' | 'applepay' | 'email' | 'manual'}}
  */
 function saveBankPushTxn_(parsed) {
   const { uid } = getSettings_();
@@ -218,14 +262,20 @@ function saveBankPushTxn_(parsed) {
   const matched = fbGet_(`users/${uid}/meta/pushMatched`) || {};
   const used = {};
   Object.keys(matched).forEach((k) => { used[matched[k]] = true; });
+  const metro = metroPushMatch(txn, candidates); // v18：凌晨的捷運入帳，車資出站時已經記了
+  if (metro) {
+    fbPut_(`users/${uid}/meta/pushMatched/${txnId}`, metro.ids[0]);
+    return { result: 'metro' };
+  }
   const d = decideBankPush(txn, candidates, used);
   if (d.result !== 'create') {
     fbPut_(`users/${uid}/meta/pushMatched/${txnId}`, d.id);
     return { result: d.result };
   }
   const category = txn.merchant ? classifyTxn(txn.merchant, '', loadUserRules_(uid)).category : '其他';
-  fbPut_(`users/${uid}/txns/${txnId}`, Object.assign({}, txn, { category, createdAt: { '.sv': 'timestamp' } }));
-  return { result: 'created' };
+  const guess = metroGuessFields(txn); // v19：凌晨 2 點多的中信扣款 → 當下就標「台北捷運」
+  fbPut_(`users/${uid}/txns/${txnId}`, Object.assign({}, txn, { category }, guess, { createdAt: { '.sv': 'timestamp' } }));
+  return { result: guess.metroGuess ? 'metroGuess' : 'created' };
 }
 
 /**
@@ -233,6 +283,7 @@ function saveBankPushTxn_(parsed) {
  * - 每一筆標狀態：new（要新增）／matched（通知信等已經記過同一筆；diff = 日期差幾天）／imported（這份帳單之前匯入過）
  * - 已經被其他期帳單配過的通知信等，不再拿來配（claimedTxnIds）
  * - dryRun：只回清單，不寫入
+ * - v19：matched 配到的是刷卡通知記的、店名還空著的 → 補上帳單的店名、分類（statementFillPatch）
  * - 寫入時只新增 new；matched 也留記號，之後重送直接跳過；在 App 刪掉的那筆不會被補回來
  */
 function handleStatement_(body) {
@@ -252,7 +303,9 @@ function handleStatement_(body) {
     const pad = Math.max.apply(null, STATEMENT_MATCH_DAYS); // 比對最多看前後幾天
     const existing = fbTxnsBetween_(uid, shiftDay_(dates[0], -pad) + 'T00:00', shiftDay_(dates[dates.length - 1], pad) + 'T23:59');
     const claimed = claimedTxnIds(done, parsed.rows); // 其他期帳單配過的不再用
-    const rows = matchStatementRows(parsed.rows, existing, claimed).map(({ row, match, diff }) => ({
+    const settled = fbGet_(`users/${uid}/meta/metroSettled`); // v18：核對過的捷運車資，用中信實際入帳的金額比對
+    const metroUsed = {};
+    const rows = matchStatementRows(parsed.rows, statementPool(existing, settled), claimed).map(({ row, match, diff }) => ({
       id: row.id,
       date: row.date,
       amount: row.amount,
@@ -271,8 +324,17 @@ function handleStatement_(body) {
     const updates = {};
     rows.forEach((r) => {
       if (r.status === 'imported') return;
-      if (r.status === 'new') {
+      // v18：通知信沒來、車資還沒核對過 → 用帳單核對，只補差額
+      const metro = r.status === 'new' && isMetroMerchant(r.merchant)
+        ? settleMetro({ date: `${r.date}T23:59`, amount: r.amount, card: r.card }, existing, metroUsed) : null;
+      if (metro) {
+        metro.ids.forEach((x) => { metroUsed[x] = true; });
+        Object.assign(updates, metroSettleUpdates(metro, { id: r.id, date: `${r.date}T12:00`, amount: r.amount, card: r.card, merchant: r.merchant }));
+      } else if (r.status === 'new') {
         updates[`txns/${r.id}`] = Object.assign(statementTxn(parsed.month, r, r.category, r.name), { createdAt: { '.sv': 'timestamp' } });
+      } else {
+        const fill = statementFillPatch(existing.find((t) => t.id === r.match), r);
+        Object.keys(fill).forEach((k) => { updates[`txns/${r.match}/${k}`] = fill[k]; });
       }
       updates[`meta/statementRows/${r.id}`] = r.match || true;
     });

@@ -181,24 +181,50 @@ function decideBankPush(txn, candidates, usedIds) {
 }
 
 /**
+ * 通知記的那筆，知道真正的店名以後要改哪些欄位（中信通知信、月底帳單共用）。
+ * 只補系統自己填的：店名空的、或系統猜的「台北捷運」（metroGuess）；分類是「其他」、或跟著猜的「交通」。
+ * Charlie 在 App 改過的店名、分類不蓋掉。
+ * @param {string} bankName  銀行寫的店名
+ * @param {string} name      要顯示的店名（帳單有對照表時跟 bankName 不同）
+ */
+function pushNamePatch(pushTxn, bankName, name, category) {
+  const patch = {};
+  const guessed = pushTxn.metroGuess === true;
+  const guessKept = guessed && pushTxn.merchant === METRO_NAME; // 猜的店名沒被改過
+  if (guessed) patch.metroGuess = null;
+  if (!pushTxn.merchant || guessKept) {
+    patch.merchant = guessKept && isMetroMerchant(bankName) ? METRO_NAME : name || '';
+    patch.merchantRaw = bankName || '';
+  }
+  if (guessKept && pushTxn.category === '交通') {
+    if (!isMetroMerchant(bankName)) patch.category = category || '其他';
+  } else if (pushTxn.category === '其他' && category && category !== '其他') patch.category = category;
+  return patch;
+}
+
+/**
+ * v19（2026/12/24 Charlie）：帳單配到通知記的那筆（例：玉山「店名待補」）→ 補店名、分類；其他來源的不動。
+ * @param {Object|undefined} txn  配到的既有交易
+ * @param {{merchant: string, name: string, category: string}} row  帳單的一筆
+ */
+function statementFillPatch(txn, row) {
+  if (!txn || txn.source !== 'push' || (txn.merchant && txn.metroGuess !== true)) return {};
+  return pushNamePatch(txn, row.merchant, row.name, row.category);
+}
+
+/**
  * 隔天的中信通知信，併進刷卡當下通知記的那筆：補上店名、卡別、商店類型。
  * Charlie 在 App 改過的店名、分類不蓋掉（通知記的店名是空的、分類是「其他」才補）。
  */
 function mergePatchForPush(pushTxn, emailRow, emailMsgId, reclassified) {
-  const patch = {
+  return Object.assign({
     card: emailRow.last4,
     storeType: emailRow.storeType || '',
     txnType: emailRow.txnType || '',
     emailMsgId,
     emailMerchant: emailRow.merchant || '',
     merged: true,
-  };
-  if (!pushTxn.merchant) {
-    patch.merchant = emailRow.merchant || '';
-    patch.merchantRaw = emailRow.merchant || '';
-  }
-  if (pushTxn.category === '其他' && reclassified && reclassified !== '其他') patch.category = reclassified;
-  return patch;
+  }, pushNamePatch(pushTxn, emailRow.merchant, emailRow.merchant, reclassified));
 }
 
 /**
@@ -211,8 +237,12 @@ function mergePatchPushToApplePay(pushTxn, applePayTxn, reclassified) {
     merchantRaw: applePayTxn.merchant,
     card: applePayTxn.card,
     source: 'applepay',
-    pushMerchant: pushTxn.merchant || '',
+    pushMerchant: pushTxn.metroGuess === true ? '' : pushTxn.merchant || '',
   };
+  if (pushTxn.metroGuess === true) {
+    patch.metroGuess = null; // 有 Apple Pay 店名 → 不是捷運
+    if (pushTxn.category === '交通') patch.category = reclassified || '其他';
+  }
   if (pushTxn.category === '其他' && reclassified && reclassified !== '其他') patch.category = reclassified;
   return patch;
 }
