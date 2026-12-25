@@ -7,7 +7,7 @@ const vm = require('vm');
 const assert = require('assert');
 
 const ctx = vm.createContext({ console });
-for (const f of ['Parser.gs', 'SenderCheck.gs', 'Classify.gs', 'ApplePay.gs', 'Merge.gs', 'Recurring.gs', 'Statement.gs', 'Orders.gs', 'Invoices.gs', 'EsunPush.gs', 'BankPush.gs', 'Metro.gs', 'Receipts.gs']) {
+for (const f of ['Parser.gs', 'SenderCheck.gs', 'Classify.gs', 'ApplePay.gs', 'Merge.gs', 'Recurring.gs', 'Statement.gs', 'Orders.gs', 'Invoices.gs', 'EsunPush.gs', 'BankPush.gs', 'Metro.gs', 'Receipts.gs', 'CathayMail.gs']) {
   vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'apps-script', f), 'utf8'), ctx, { filename: f });
 }
 // App 的花費提醒計算（第 4 階段）
@@ -1006,7 +1006,7 @@ function metroWorld(txns, keywords) {
     ContentService: { createTextOutput: (t) => ({ t, setMimeType() { return this; } }), MimeType: {} },
     Utilities: { formatDate: () => String(++w.n) }, n: 0,
   });
-  for (const f of ['Config.gs', 'Parser.gs', 'SenderCheck.gs', 'Classify.gs', 'ApplePay.gs', 'Merge.gs', 'Recurring.gs', 'Statement.gs', 'EsunPush.gs', 'BankPush.gs', 'Metro.gs', 'GmailImport.gs', 'Backfill.gs', 'WebApp.gs']) {
+  for (const f of ['Config.gs', 'Parser.gs', 'SenderCheck.gs', 'Classify.gs', 'ApplePay.gs', 'Merge.gs', 'Recurring.gs', 'Statement.gs', 'EsunPush.gs', 'BankPush.gs', 'Metro.gs', 'GmailImport.gs', 'Backfill.gs', 'CathayMail.gs', 'WebApp.gs']) {
     vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'apps-script', f), 'utf8'), w, { filename: f });
   }
   if (keywords) w.DEFAULT_KEYWORDS = keywords;
@@ -1025,6 +1025,9 @@ function metroWorld(txns, keywords) {
     tap: (now, amount) => post(now, { merchant: '', amount, card: '中國信託LINE Pay御璽卡' }),
     shop: (now, merchant, amount) => post(now, { merchant, amount, card: '中國信託LINE Pay御璽卡' }),
     push: (now, n) => post(now, { text: `【刷卡通知】您於 ${now.slice(0, 10).replace(/-/g, '/')} ${now.slice(11)} 中信卡消費$${n}元 (正卡)` }),
+    pay: (now, merchant, amount, card) => post(now, { merchant, amount, card }),
+    cathayPush: (now, n, m) => post(now, { text: `【刷卡通知】金額NT$${n}元 卡號末四碼3040於 ${now.slice(0, 10).replace(/-/g, '/')} ${now.slice(11)}在${m}刷卡，點擊查看消費明細` }),
+    cathayMail: (html, dryRun) => { w.html = html; w.Gmail.Users.Messages.list = () => ({ messages: [{ id: 'cm1' }] }); return plain(w.importCathay_({ dryRun })); },
     esun: (now, n) => post(now, { text: `信用卡消費 ${n}元通知` }),
     statement: (rows, dryRun, bank) => JSON.parse(post('2026-12-31T12:00', { action: 'statement', bank: bank || 'ctbc', month: '2026-12', rows, dryRun })),
     email: (id, rows) => {
@@ -1323,6 +1326,75 @@ test('補舊帳：有一筆對不上（金額、時間、自己改過、分類�
   }
   const w = metroWorld(null, KW); w.esun('2026-12-21T16:36', 348); w.list()[0].catManual = true;
   assert.strictEqual(w.call('2026-12-25T22:10', { action: 'backfill', dryRun: false, rows: [ok] }).ok, false);
+});
+
+// ---------- v22：Wallet 其他卡、玉山合併、國泰彙整信 ----------
+console.log('Cards v22');
+test('卡別：玉山、Costco（富邦）、Richart（台新）認得出來', () => {
+  assert.deepStrictEqual(['玉山悠遊聯名卡', 'Costco聯名卡', 'Richart卡（原玫瑰）', 'Richart卡（原FlyGo）', '國泰世華CUBE卡（原KOKO卡）', '中信中油VIP感應御璽卡'].map((x) => cardFromName(x)),
+    ['esun', 'fubon_card', 'taishin', 'taishin', '3040', '3638']);
+});
+test('玉山：通知先到、Apple Pay 先到，都只有一筆，留 Apple Pay 的店名', () => {
+  const a = metroWorld();
+  a.esun('2026-12-26T12:00', 120); a.pay('2026-12-26T12:01', 'Cafe', 'NT$120', '玉山悠遊聯名卡');
+  assert.deepStrictEqual(a.list().map((t) => [t.merchant, t.amount, t.card]), [['Cafe', 120, 'esun']]);
+  a.esun('2026-12-26T12:02', 120); // 同一則通知重送
+  assert.strictEqual(a.list().length, 1);
+  const b = metroWorld();
+  b.pay('2026-12-26T12:00', 'Cafe', 'NT$120', '玉山悠遊聯名卡');
+  assert.match(b.esun('2026-12-26T12:01', 120), /沒有重複/);
+  assert.deepStrictEqual([b.list().length, b.sum()], [1, 120]);
+});
+test('玉山：10 分鐘內真的買兩次同金額 → 還是兩筆', () => {
+  const a = metroWorld();
+  a.esun('2026-12-26T12:00', 50); a.pay('2026-12-26T12:00', 'A', 'NT$50', '玉山悠遊聯名卡');
+  a.esun('2026-12-26T12:06', 50);
+  assert.strictEqual(a.sum(), 100);
+  const b = metroWorld();
+  b.pay('2026-12-26T12:00', 'A', 'NT$50', '玉山悠遊聯名卡'); b.esun('2026-12-26T12:01', 50);
+  b.pay('2026-12-26T12:06', 'A', 'NT$50', '玉山悠遊聯名卡'); b.esun('2026-12-26T12:07', 50);
+  assert.strictEqual(b.sum(), 100);
+});
+test('Costco：Apple Pay 記過 → 匯入富邦帳單不會再記一次', () => {
+  const w = metroWorld();
+  w.pay('2026-12-26T15:00', 'Costco', 'NT$1,999', 'Costco聯名卡');
+  const rows = [{ date: '2026-12-26', amount: 1999, merchant: '好市多' }];
+  assert.strictEqual(w.statement(rows, true, 'fubon').rows[0].status, 'matched');
+  w.statement(rows, false, 'fubon');
+  assert.deepStrictEqual([w.list().length, w.sum()], [1, 1999]);
+});
+const cathayMail = (items) => `<table><tr><td><table><tr><td>卡號後4碼： 3040</td></tr></table>${items.map(([d, tm, n, m, ty, rg]) => `
+  <table class="spend-table"><tbody><tr><td class="style_head">卡別</td><td>行動卡號後4碼</td><td>授權日期</td><td>授權時間</td><td>消費地區</td></tr>
+  <tr><td>正卡</td><td>    </td><td>${d}</td><td>${tm}</td><td>${rg === undefined ? 'TW' : rg}</td></tr>
+  <tr><td colspan="2">消費金額</td><td>商店名稱</td><td>消費類別</td><td>備註</td></tr>
+  <tr><td colspan="2">${n}</td><td>${m}</td><td>${ty}</td><td>&nbsp;</td></tr></tbody></table>`).join('')}</td></tr></table>`;
+test('國泰彙整信：解析多筆；格式不認得就回報，不亂記', () => {
+  const r = plain(ctx.parseCathayHtml(cathayMail([['2026/12/27', '16:39', 'NT$3', 'ｍｏｍｏ', '一般購物'], ['2026/12/27', '13:01', 'NT$1,400', '', '交通∕運輸', '']])));
+  assert.deepStrictEqual(r, { rows: [
+    { last4: '3040', date: '2026-12-27T16:39', amount: 3, merchant: 'momo', storeType: '一般購物', region: 'TW' },
+    { last4: '3040', date: '2026-12-27T13:01', amount: 1400, merchant: '', storeType: '交通/運輸', region: '' }], errors: [] });
+  assert.strictEqual(ctx.parseCathayHtml(cathayMail([['2026/12/27', '16:39', 'US$3', 'x', 'y']])).errors.length, 1);
+});
+test('國泰：Apple Pay＋通知＋隔天的信 → 只有一筆；漏記的補上；重跑不變', () => {
+  const w = metroWorld();
+  w.pay('2026-12-27T13:01', 'Store', 'NT$400', '國泰世華CUBE卡（原KOKO卡）');
+  w.cathayPush('2026-12-27T13:01', 400, '交通／運輸');
+  const html = cathayMail([['2026/12/27', '13:01', 'NT$400', '', '交通∕運輸'], ['2026/12/27', '18:00', 'NT$88', '測試店', '一般購物']]);
+  assert.deepStrictEqual(w.cathayMail(html, true).rows.map((r) => r.status), ['matched', 'new']);
+  assert.strictEqual(w.list().length, 1, '試跑不寫入');
+  w.cathayMail(html, false); w.cathayMail(html, false);
+  assert.deepStrictEqual([w.list().length, w.sum()], [2, 488]);
+  assert.deepStrictEqual(w.list().map((t) => [t.category, t.merged]), [['交通', true], ['購物', false]]);
+});
+test('國泰：12/26 以前沒記到的只列出來，不補舊帳', () => {
+  const w = metroWorld();
+  const r = w.cathayMail(cathayMail([['2026/12/18', '13:01', 'NT$400', '', '交通∕運輸']]), false);
+  assert.deepStrictEqual([r.rows[0].status, w.list().length], ['old', 0]);
+  const v = metroWorld();
+  v.cathayPush('2026-12-18T13:01', 400, '交通／運輸');
+  const before = plain(v.list());
+  v.cathayMail(cathayMail([['2026/12/18', '13:01', 'NT$400', '', '交通∕運輸']]), false);
+  assert.deepStrictEqual(plain(v.list()), before, '對得到的舊帳也不改');
 });
 
 console.log(`\n${passed} 通過，${failed} 失敗`);

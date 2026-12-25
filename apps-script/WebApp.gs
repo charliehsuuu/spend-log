@@ -28,6 +28,7 @@ function doPost(e) {
   if (body.action === 'orders') return handleImport_(body, importOrders_);
   if (body.action === 'invoices') return handleImport_(body, importInvoices_);
   if (body.action === 'receipts') return handleImport_(body, importReceipts_);
+  if (body.action === 'cathay') return handleImport_(body, importCathay_);
   if (body.action === 'backfill') return handleBackfill_(body);
   if (body.action === 'bank_push' || body.action === 'esun_push' || (!body.action && looksLikeBankPush(body))) {
     return body.action === 'esun_push' || pushKind(bankPushText_(body)) === 'esun' ? handleEsunPush_(body) : handleBankPush_(body);
@@ -168,6 +169,7 @@ function handleEsunPush_(body) {
     const r = saveEsunPushTxn_(parsed);
     console.log(JSON.stringify({ event: 'esunpush_saved', result: r.result }));
     const message = r.result === 'duplicate' ? '已記帳（之前已收到）'
+      : r.result === 'applepay' ? '已記帳（Apple Pay 已經記了，沒有重複）'
       : r.result === 'manual' ? '已記帳（之前用＋記過，沒有重複記）'
       : `已記帳：玉山卡 ${txn.amount} 元`;
     return textReply_(message);
@@ -182,7 +184,7 @@ function handleEsunPush_(body) {
 /**
  * 寫入一筆玉山推播交易（decideEsunPush 決定新增、重送、或已經用＋記過）。
  * 用＋記過的那筆不動（店名、分類都照 Charlie 記的），只記在 meta/pushMatched，重送時不會再新增。
- * @return {{result: 'created' | 'duplicate' | 'manual'}}
+ * @return {{result: 'created' | 'duplicate' | 'applepay' | 'manual'}}
  */
 function saveEsunPushTxn_(parsed) {
   const { uid } = getSettings_();
@@ -197,9 +199,9 @@ function saveEsunPushTxn_(parsed) {
   Object.keys(matched).forEach((k) => { usedManual[matched[k]] = true; });
   const d = decideEsunPush(txn, candidates, usedManual);
   if (d.result === 'duplicate') return { result: 'duplicate' };
-  if (d.result === 'manual') {
+  if (d.result !== 'create') {
     fbPut_(`users/${uid}/meta/pushMatched/${txnId}`, d.id);
-    return { result: 'manual' };
+    return { result: d.result };
   }
   fbPut_(`users/${uid}/txns/${txnId}`, Object.assign({}, txn, { createdAt: { '.sv': 'timestamp' } }));
   return { result: 'created' };

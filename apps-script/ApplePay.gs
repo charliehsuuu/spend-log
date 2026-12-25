@@ -70,6 +70,10 @@ function cardFromName(name) {
   if (/0564/.test(n) || /LINE\s*PAY/.test(n)) return '0564';
   if (/3638/.test(n) || /中油/.test(n)) return '3638';
   if (/3040/.test(n) || /國泰|CATHAY|CUBE/.test(n)) return '3040'; // v14：國泰世華卡【待確認】Wallet 卡名
+  // v22（2026/12/25 Charlie 把 Wallet 的卡都加進捷徑）：卡名照 iPhone 捷徑裡看到的
+  if (/玉山/.test(n)) return 'esun';
+  if (/COSTCO|富邦/.test(n)) return 'fubon_card'; // Costco 聯名卡是富邦發的
+  if (/RICHART|台新/.test(n)) return 'taishin';
   return 'unknown';
 }
 

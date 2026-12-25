@@ -95,16 +95,22 @@ function flattenPushValue_(v, depth) {
 /**
  * 寫入前的判斷（純函式）：
  * - duplicate：同金額的玉山推播 2 分鐘內已經記過（同一則通知重送）
+ * - applepay（v22）：Apple Pay 捷徑已經記了同一筆（同金額、10 分鐘內、還沒被別則通知配過）→ 不新增
  * - manual：用＋記過的玉山卡、同金額、差 1 天內、還沒被配過 → 不新增
  * - create：新增
  * @param {Object} txn  parseEsunPush 的 txn
  * @param {Array<Object>} candidates  前後 1 天的交易（每筆要有 id）
  * @param {Object=} usedManual  已經被別則推播配過的手動交易 id（/meta/pushMatched 的值）
- * @return {{result: 'duplicate'|'manual'|'create', id?: string}}
+ * @return {{result: 'duplicate'|'applepay'|'manual'|'create', id?: string}}
  */
 function decideEsunPush(txn, candidates, usedManual) {
   const dup = findMergeCandidate(txn, candidates, 'push', ESUN_PUSH_DUP_MIN);
   if (dup) return { result: 'duplicate', id: dup.id };
+  // id 是 p_ 開頭的 Apple Pay 筆 = 已經跟另一則通知合併過；只有 2 分鐘內的才當成同一則重送
+  const free = (candidates || []).filter((c) => c && (!/^p_/.test(c.id)
+    || Math.abs(minutesOf(c.date) - minutesOf(txn.date)) <= ESUN_PUSH_DUP_MIN));
+  const ap = findPushMatch_(txn, free, ['applepay'], PUSH_SAME_MIN, usedManual);
+  if (ap) return { result: 'applepay', id: ap.id };
   const manual = findMergeCandidate(txn, candidates, 'manual', ESUN_PUSH_MANUAL_MIN, usedManual);
   if (manual) return { result: 'manual', id: manual.id };
   return { result: 'create' };

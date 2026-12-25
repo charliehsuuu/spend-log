@@ -16,6 +16,12 @@ function importFromGmail() {
       console.error(JSON.stringify({ event: 'recurring_error', reason: String((err && err.message) || err).slice(0, 300) }));
     }
     const result = runImport_({ dryRun: false });
+    // v22：國泰隔天的消費彙整通知 → 核對、補漏記的（CathayMail.gs）
+    try {
+      importCathay_({ dryRun: false });
+    } catch (err) {
+      console.error(JSON.stringify({ event: 'cathay_error', reason: String((err && err.message) || err).slice(0, 300) }));
+    }
     // 2A：順便讀網購訂單信（Orders.gs）；出錯只記 log，不影響記帳
     try {
       importOrders_({ dryRun: false });
