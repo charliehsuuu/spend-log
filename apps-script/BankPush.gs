@@ -196,9 +196,9 @@ function pushNamePatch(pushTxn, bankName, name, category) {
     patch.merchant = guessKept && isMetroMerchant(bankName) ? METRO_NAME : name || '';
     patch.merchantRaw = bankName || '';
   }
-  if (guessKept && pushTxn.category === '交通') {
+  if (guessKept && pushTxn.category === '交通' && pushTxn.catManual !== true) {
     if (!isMetroMerchant(bankName)) patch.category = category || '其他';
-  } else if (pushTxn.category === '其他' && category && category !== '其他') patch.category = category;
+  } else if (canReclassify(pushTxn) && category && category !== '其他') patch.category = category;
   return patch;
 }
 
@@ -241,9 +241,9 @@ function mergePatchPushToApplePay(pushTxn, applePayTxn, reclassified) {
   };
   if (pushTxn.metroGuess === true) {
     patch.metroGuess = null; // 有 Apple Pay 店名 → 不是捷運
-    if (pushTxn.category === '交通') patch.category = reclassified || '其他';
+    if (pushTxn.category === '交通' && pushTxn.catManual !== true) patch.category = reclassified || '其他';
   }
-  if (pushTxn.category === '其他' && reclassified && reclassified !== '其他') patch.category = reclassified;
+  if (canReclassify(pushTxn) && reclassified && reclassified !== '其他') patch.category = reclassified;
   return patch;
 }
 

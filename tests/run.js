@@ -7,7 +7,7 @@ const vm = require('vm');
 const assert = require('assert');
 
 const ctx = vm.createContext({ console });
-for (const f of ['Parser.gs', 'SenderCheck.gs', 'Classify.gs', 'ApplePay.gs', 'Merge.gs', 'Recurring.gs', 'Statement.gs', 'Orders.gs', 'Invoices.gs', 'EsunPush.gs', 'BankPush.gs', 'Metro.gs']) {
+for (const f of ['Parser.gs', 'SenderCheck.gs', 'Classify.gs', 'ApplePay.gs', 'Merge.gs', 'Recurring.gs', 'Statement.gs', 'Orders.gs', 'Invoices.gs', 'EsunPush.gs', 'BankPush.gs', 'Metro.gs', 'Receipts.gs']) {
   vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'apps-script', f), 'utf8'), ctx, { filename: f });
 }
 // App 的花費提醒計算（第 4 階段）
@@ -1006,7 +1006,7 @@ function metroWorld(txns, keywords) {
     ContentService: { createTextOutput: (t) => ({ t, setMimeType() { return this; } }), MimeType: {} },
     Utilities: { formatDate: () => String(++w.n) }, n: 0,
   });
-  for (const f of ['Config.gs', 'Parser.gs', 'SenderCheck.gs', 'Classify.gs', 'ApplePay.gs', 'Merge.gs', 'Recurring.gs', 'Statement.gs', 'EsunPush.gs', 'BankPush.gs', 'Metro.gs', 'GmailImport.gs', 'WebApp.gs']) {
+  for (const f of ['Config.gs', 'Parser.gs', 'SenderCheck.gs', 'Classify.gs', 'ApplePay.gs', 'Merge.gs', 'Recurring.gs', 'Statement.gs', 'EsunPush.gs', 'BankPush.gs', 'Metro.gs', 'GmailImport.gs', 'Backfill.gs', 'WebApp.gs']) {
     vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'apps-script', f), 'utf8'), w, { filename: f });
   }
   if (keywords) w.DEFAULT_KEYWORDS = keywords;
@@ -1031,6 +1031,7 @@ function metroWorld(txns, keywords) {
       w.html = mail(rows.map(([d, n, m, ty]) => ['LINE Pay信用卡<br>(正卡)', '0564', d.slice(0, 10).replace(/-/g, '/') + '<br>' + d.slice(11), ` $${n} 元 `, m, ty || '交通汽修/停車<br>實體卡交易']));
       w.processMessage_(id, { uid: 'U', labelIds: {}, userRules: [], unknownTypes: {}, dryRun: false, stats: { rows: 0, existed: 0, merged: 0, imported: 0, byCategory: {}, classifiedBy: {} } });
     },
+    call: (now, body) => JSON.parse(post(now, body)),
     list: () => Object.values(db.users.U.txns),
     sum: () => Object.values(db.users.U.txns).reduce((s, t) => s + t.amount, 0),
   };
@@ -1181,6 +1182,147 @@ test('玉山通知「店名待補」→ 帳單匯入時補店名、分類；試�
   assert.deepStrictEqual(r.rows.map((x) => x.status), ['matched', 'matched'], JSON.stringify(r));
   assert.deepStrictEqual(w.list().map((t) => [t.merchant, t.category, t.source]), [['ANTHROPIC', '數位／訂閱', 'push'], ['我自己寫的', '其他', 'push']]);
   assert.strictEqual(w.sum(), 703);
+});
+
+console.log('自動分類加強（v20）');
+test('全形店名認得出來：富邦ｍｏｍｏ－ＥＣ → 購物', () => {
+  const kw = { '購物': ['MOMO'], '餐飲': ['EGG BUN'] };
+  assert.strictEqual(classifyTxn('富邦ｍｏｍｏ－ＥＣ', '', [], kw).category, '購物');
+  assert.strictEqual(classifyTxn('ＥＧＧ　ＢＵＮ　測試', '', [], kw).category, '餐飲');
+  assert.strictEqual(classifyTxn('富邦momo', '', [{ keyword: '富邦ｍｏｍｏ', category: '日用' }], kw).category, '日用');
+});
+test('銀行類型：休閒娛樂 → 娛樂、醫療美容 → 醫療；店名關鍵字優先', () => {
+  assert.strictEqual(classifyTxn('暫無商店資訊', '休閒/娛樂/繳費', [], {}).category, '娛樂');
+  assert.strictEqual(classifyTxn('某某', '醫療美容/繳費', [], {}).category, '醫療');
+  assert.strictEqual(classifyTxn('測試休息站停車', '休閒/娛樂/繳費', [], { '停車／監理': ['停車'] }).category, '停車／監理');
+  assert.strictEqual(classifyTxn('ＬＩＮＥ　Ｐａｙ', '', [], {}).category, '其他');
+});
+test('自己選的分類（catManual）不會被蓋掉，選「其他」也一樣', () => {
+  const row = { merchant: '暫無商店資訊', storeType: '休閒/娛樂/繳費', txnType: '行動支付', last4: '0564' };
+  for (const [cat, manual, want] of [['其他', true, undefined], ['其他', false, '娛樂'], ['購物', true, undefined]]) {
+    const t = { merchant: 'Cashbox', merchantRaw: 'Cashbox', category: cat, catManual: manual };
+    const p = Object.assign({}, t, { merchant: '', merchantRaw: '' });
+    assert.strictEqual(mergePatchForApplePay(t, row, 'm', '娛樂').category, want);
+    assert.strictEqual(ctx.mergePatchForPush(p, row, 'm', '娛樂').category, want);
+    assert.strictEqual(ctx.mergePatchPushToApplePay(p, t, '娛樂').category, want);
+    assert.strictEqual(mergePatchForEmail(t, t, '娛樂').category, want);
+  }
+  const guess = { merchant: '台北捷運', category: '交通', metroGuess: true, catManual: true };
+  assert.strictEqual('category' in ctx.mergePatchForPush(guess, row, 'm', '娛樂'), false);
+  assert.strictEqual('category' in ctx.notMetroPatch({ transit: true, catManual: true }, row, '娛樂'), false);
+});
+test('App 和 Apps Script 的分類清單一致（福委墊款只在 App）', () => {
+  const html = fs.readFileSync(path.join(__dirname, '..', 'index.html'), 'utf8');
+  const ids = [...html.split('const CATEGORIES = [')[1].split('];')[0].matchAll(/id: '([^']+)'/g)].map((m) => m[1]).filter((x) => x !== '福委墊款');
+  assert.deepStrictEqual(ids, plain(vm.runInContext('CATEGORY_LIST', ctx)));
+});
+
+console.log('國外交易服務費（v21）');
+test('刷卡通知 348＋帳單 353（含服務費 5）→ 同一筆，不重複，金額改成 353；重送不變', () => {
+  const w = metroWorld(null, KW);
+  for (const [d, n] of [['2026-12-21T16:36', 348], ['2026-12-22T00:54', 348], ['2026-12-22T01:19', 360], ['2026-12-22T13:33', 355], ['2026-12-20T12:46', 690]]) w.esun(d, n);
+  const rows = [['2026-12-21', 353, 5], ['2026-12-21', 353, 5], ['2026-12-21', 365, 5], ['2026-12-21', 360, 5], ['2026-12-20', 700, 10]].map(([date, amount, fee]) => ({ date, amount, merchant: 'ANTHROPIC', fee }));
+  const dry = w.statement(rows, true, 'esun');
+  assert.deepStrictEqual(dry.rows.map((r) => r.status), Array(5).fill('matched'), JSON.stringify(dry));
+  assert.strictEqual(w.sum(), 2101);
+  w.statement(rows, false, 'esun'); w.statement(rows, false, 'esun');
+  assert.deepStrictEqual([w.list().length, w.sum()], [5, 2131]);
+  assert.deepStrictEqual(w.list().map((t) => t.amount).sort(), [353, 353, 360, 365, 700]);
+  assert.ok(w.list().every((t) => t.merchant === 'ANTHROPIC' && t.category === '數位／訂閱'));
+});
+test('自己已經記了含服務費的總額 → 也配得到，金額不動；真的沒記過的照樣新增', () => {
+  const rows = [{ id: 'r1', date: '2026-12-21', amount: 353, fee: 5, card: 'esun' }];
+  const t = { id: 'm1', date: '2026-12-21T12:00', amount: 353, card: 'esun', source: 'manual' };
+  assert.strictEqual(plain(matchStatementRows(rows, [t]))[0].match, 'm1');
+  assert.deepStrictEqual(plain(ctx.statementFeePatch(t, rows[0])), {});
+  assert.strictEqual(plain(matchStatementRows(rows, []))[0].match, null);
+});
+test('服務費格式不對 → 整份不收；沒帶服務費的舊格式照舊', () => {
+  const p = (fee) => parseStatementPayload({ bank: 'esun', month: '2026-12', rows: [Object.assign({ date: '2026-12-21', amount: 353, merchant: 'X' }, fee === undefined ? {} : { fee })] });
+  assert.deepStrictEqual([p(-1).ok, p(353).ok, p('5').ok, p(5).ok, p().ok], [false, false, false, true, true]);
+  assert.strictEqual(p(5).rows[0].id, p().rows[0].id);
+});
+
+console.log('用收據補店名（v21）');
+const UBER = '<table><tr><td>2026 年 12 月 27 日 下午 12:26</td></tr><tr><td>測試，感謝您的訂單<br>以下是您在測試吐司 一店訂購的電子明細。</td></tr><tr><td>總計</td><td>$216.00</td></tr><tr><td>$75.00</td><td>已使用優惠</td></tr><tr><td>Mastercard &#8226;&#8226;&#8226;&#8226;9999</td><td>$216.00</td></tr></table>';
+const GPLAY = 'Google Play\n你訂閱的項目已續訂\n訂單日期： 2026年12月28日 晚上9:03:47 [GMT+8]\n商品 價格\n\nYouTube Premium 家庭 (YouTube) 每月 $479.00\n\n自動續訂\n\n總計: 每月 $479.00\n(內含加值稅 $23.00)\n付款方式：\nMastercard-9999\n';
+const pushTxn = (o) => Object.assign({ id: 'p1', source: 'push', card: 'esun', date: '2026-12-27T12:26', amount: 216, merchant: '', merchantRaw: '', category: '其他' }, o);
+test('Uber Eats、Google Play 收據讀得出時間、金額、店名、卡', () => {
+  assert.deepStrictEqual(plain(ctx.parseReceipt('ubereats', UBER)), { ok: true, shop: 'ubereats', date: '2026-12-27T12:26', amount: 216, name: 'Uber Eats 測試吐司 一店', last4: '9999', renewal: false });
+  assert.deepStrictEqual(plain(ctx.parseReceipt('googleplay', GPLAY)), { ok: true, shop: 'googleplay', date: '2026-12-28T21:03', amount: 479, name: 'Google Play YouTube Premium 家庭 (YouTube)', last4: '9999', renewal: true });
+  const en = ctx.parseReceipt('ubereats', "Sep 28, 2026 12:54 PM Sep 28, 2026 , 12:54 PM Thanks for ordering Here's your receipt for 測試吐司. Total NT$297.00 To view Mastercard ••••9999 NT$297.00");
+  assert.deepStrictEqual([en.date, en.amount, en.name, en.last4], ['2026-09-28T12:54', 297, 'Uber Eats 測試吐司', '9999']);
+});
+test('Google One 年費收據（$650.00/年、PayPal 付款）讀得出來', () => {
+  const r = ctx.parseReceipt('googleplay', '訂單日期： 2027年4月30日 上午10:49:09 [GMT+8]\n商品 價格\n100 GB (Google One) (開發人員：Google LLC) $650.00/年\n自動續訂\n總計: $650.00/年\n付款方式：\nPayPal：test@example.com');
+  assert.deepStrictEqual([r.date, r.amount, r.name, r.last4], ['2027-04-30T10:49', 650, 'Google Play 100 GB (Google One) (開發人員：Google LLC)', '']);
+});
+test('收據：乘車、外幣、有小數、缺時間 → 不補', () => {
+  assert.strictEqual(ctx.parseReceipt('ubereats', '2026 年 12 月 27 日 下午 12:26 感謝您搭乘 總計 $216.00').ok, false);
+  assert.strictEqual(ctx.parseReceipt('ubereats', UBER.replace(/\$216\.00/g, 'US$216.00')).ok, false);
+  assert.strictEqual(ctx.parseReceipt('ubereats', UBER.replace(/216\.00/g, '216.50')).ok, false);
+  assert.strictEqual(ctx.parseReceipt('ubereats', UBER.replace('下午 12:26', '')).ok, false);
+});
+test('收據配對：剛好一筆才補；金額、時間、卡不合或兩筆以上都不猜', () => {
+  const r = ctx.parseReceipt('ubereats', UBER);
+  const hit = (...t) => { const x = ctx.findReceiptTxn(r, t, {}); return x && x.id; };
+  assert.strictEqual(hit(pushTxn()), 'p1');
+  assert.strictEqual(hit(pushTxn({ amount: 215 })), null);
+  assert.strictEqual(hit(pushTxn({ date: '2026-12-27T12:47' })), null);
+  assert.strictEqual(hit(pushTxn(), pushTxn({ id: 'p2', date: '2026-12-27T12:30' })), null);
+  assert.strictEqual(hit(pushTxn({ card: '0564' })), null);
+  assert.strictEqual(ctx.findReceiptTxn(Object.assign({}, r, { last4: '0564' }), [pushTxn()], {}), null);
+  assert.strictEqual(ctx.findReceiptTxn(Object.assign({}, r, { last4: '0564' }), [pushTxn({ card: '0564', source: 'email', merchant: 'LINE Pay' })], {}).id, 'p1');
+});
+test('收據配對：自己選過分類、已有店名、發布前的舊帳都不動', () => {
+  const r = ctx.parseReceipt('ubereats', UBER);
+  for (const o of [{ catManual: true }, { category: '交際費' }, { merchant: '我自己寫的' }, { source: 'manual' }]) assert.strictEqual(ctx.findReceiptTxn(r, [pushTxn(o)], {}), null);
+  const old = ctx.parseReceipt('ubereats', UBER.replace('12 月 27', '12 月 25'));
+  assert.strictEqual(ctx.findReceiptTxn(old, [pushTxn({ date: '2026-12-25T12:26' })], {}), null);
+});
+test('續訂收據可以配到剛好早一天的通知；一般收據不行', () => {
+  const g = ctx.parseReceipt('googleplay', GPLAY);
+  const t = pushTxn({ amount: 479, date: '2026-12-27T21:03' });
+  assert.strictEqual(ctx.findReceiptTxn(g, [t], {}).id, 'p1');
+  assert.strictEqual(ctx.findReceiptTxn(Object.assign({}, g, { renewal: false }), [t], {}), null);
+  assert.strictEqual(ctx.findReceiptTxn(g, [pushTxn({ amount: 479, date: '2026-12-27T15:00' })], {}), null);
+});
+test('收據補的分類：自訂規則 > 關鍵字 > 店家預設；補過之後中信通知信、帳單不會蓋掉', () => {
+  const u = ctx.parseReceipt('ubereats', UBER);
+  const cat = (rules, kw) => ctx.receiptPatch(u, pushTxn(), 'm', rules, '餐飲', kw).category;
+  assert.deepStrictEqual([cat([], {}), cat([], { '日用': ['測試吐司'] }), cat([{ keyword: 'Uber Eats', category: '交際費' }], {})], ['餐飲', '日用', '交際費']);
+  const t = Object.assign(pushTxn({ card: 'ctbc' }), plain(ctx.receiptPatch(u, pushTxn(), 'm', [], '餐飲', {})));
+  const p = ctx.mergePatchForPush(t, { last4: '0564', merchant: '優步', storeType: '' }, 'e', '交通');
+  assert.strictEqual('merchant' in p || 'category' in p, false);
+  assert.deepStrictEqual(plain(ctx.statementFillPatch(t, { merchant: 'X', name: 'X', category: '購物' })), {});
+});
+
+console.log('補舊帳（v21）');
+test('補舊帳：試跑不寫；先備份再補店名和分類；金額、筆數不變；可以還原', () => {
+  const w = metroWorld(null, KW);
+  w.esun('2026-12-21T16:36', 348); w.esun('2026-12-22T00:54', 348);
+  const rows = [['2026-12-21T16:36', 348], ['2026-12-22T00:54', 348]].map(([date, amount]) => ({ date, amount, card: 'esun', merchant: 'ANTHROPIC', category: '數位／訂閱' }));
+  const before = JSON.stringify(w.db.txns);
+  assert.strictEqual(w.call('2026-12-25T22:10', { action: 'backfill', rows }).dryRun, true);
+  assert.strictEqual(JSON.stringify(w.db.txns), before);
+  const r = w.call('2026-12-25T22:10', { action: 'backfill', rows, dryRun: false });
+  assert.deepStrictEqual([r.ok, r.backup, r.backedUp], [true, '20261225T2210', 2], JSON.stringify(r));
+  assert.deepStrictEqual(w.list().map((t) => [t.amount, t.merchant, t.category]), [[348, 'ANTHROPIC', '數位／訂閱'], [348, 'ANTHROPIC', '數位／訂閱']]);
+  assert.strictEqual(JSON.stringify(w.db.backups['20261225T2210'].txns), before);
+  assert.strictEqual(w.call('2026-12-25T22:12', { action: 'backfill', restore: r.backup, dryRun: false }).restored, 2);
+  assert.strictEqual(JSON.stringify(w.db.txns), before);
+});
+test('補舊帳：有一筆對不上（金額、時間、自己改過、分類名稱錯）→ 整批不寫', () => {
+  const ok = { date: '2026-12-21T16:36', amount: 348, card: 'esun', merchant: 'ANTHROPIC', category: '數位／訂閱' };
+  for (const bad of [{ amount: 349 }, { date: '2026-12-22T00:55' }, { category: '數位' }]) {
+    const w = metroWorld(null, KW);
+    w.esun('2026-12-21T16:36', 348); w.esun('2026-12-22T00:54', 348);
+    const before = JSON.stringify(w.db);
+    assert.strictEqual(w.call('2026-12-25T22:10', { action: 'backfill', dryRun: false, rows: [ok, { ...ok, date: '2026-12-22T00:54', ...bad }] }).ok, false);
+    assert.strictEqual(JSON.stringify(w.db), before);
+  }
+  const w = metroWorld(null, KW); w.esun('2026-12-21T16:36', 348); w.list()[0].catManual = true;
+  assert.strictEqual(w.call('2026-12-25T22:10', { action: 'backfill', dryRun: false, rows: [ok] }).ok, false);
 });
 
 console.log(`\n${passed} 通過，${failed} 失敗`);

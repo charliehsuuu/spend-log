@@ -5,13 +5,14 @@
  *   1. 使用者自訂規則（Firebase /users/{uid}/rules，店名包含 keyword）
  *   2. 預設關鍵字（DEFAULT_KEYWORDS，放在 PrivateRules.gs，不進 GitHub）
  *   3. 商店類型對照（STORE_TYPE_MAP）；沒見過的商店類型 →「其他」並回報 unknownStoreType
- * 同一層有多個關鍵字命中時，取最長的那個（比較精確）。英文不分大小寫。
+ * 同一層有多個關鍵字命中時，取最長的那個（比較精確）。英文不分大小寫，全形半形視為相同（v20：中信寫「富邦ｍｏｍｏ－ＥＣ」）。
  */
 
 // 「特殊」（第 4 階段）：修車這種不常發生的大筆錢，由 Charlie 自己在 App 選，自動分類不會用到
 // 「孝親費」（2026/12/08）：給爸媽的錢，Charlie 自己記或設成固定支出（每月自動記）
 // 「交際費」（2026/12/19）：請客、送禮、應酬；Charlie 自己選或用分類規則
-const CATEGORY_LIST = ['餐飲', '加油', '交通', '停車／監理', '購物', '日用', '數位／訂閱', '分期', '醫療', '房貸', '保險', '利息', '孝親費', '交際費', '特殊', '其他'];
+// 「娛樂」（2026/12/25）：KTV、電影、遊樂；銀行的「休閒/娛樂/繳費」會歸到這裡，也可以自己選
+const CATEGORY_LIST = ['餐飲', '加油', '交通', '停車／監理', '購物', '日用', '數位／訂閱', '分期', '醫療', '房貸', '保險', '利息', '孝親費', '交際費', '娛樂', '特殊', '其他'];
 
 // 商店類型對照（2026/12/02 依 9～11 月資料補了三條；交通汽修/停車、生活繳費/外送/電商 範圍太雜，不對照）
 const STORE_TYPE_MAP = {
@@ -19,6 +20,8 @@ const STORE_TYPE_MAP = {
   '百貨賣場/精品服飾': '購物',
   '量販超市/食品': '日用',
   '醫療/繳費': '醫療',
+  '醫療美容/繳費': '醫療', // v20
+  '休閒/娛樂/繳費': '娛樂', // v20：店名認不出來才會看類型（休息站也被銀行歸在這類，所以店名關鍵字優先）
 };
 
 /**
@@ -29,7 +32,7 @@ const STORE_TYPE_MAP = {
  * @return {{category: string, by: string, keyword: string, unknownStoreType: boolean}}
  */
 function classifyTxn(merchant, storeType, userRules, defaultKeywords) {
-  const name = String(merchant || '').toLowerCase();
+  const name = foldName_(merchant);
 
   const user = bestKeywordMatch_(name, (userRules || [])
     .filter((r) => r && r.keyword && CATEGORY_LIST.indexOf(r.category) >= 0)
@@ -52,12 +55,17 @@ function classifyTxn(merchant, storeType, userRules, defaultKeywords) {
   return { category: '其他', by: 'none', keyword: '', unknownStoreType: !!st };
 }
 
+/** 比對用：全形轉半形、轉小寫 */
+function foldName_(s) {
+  return String(s || '').normalize('NFKC').trim().toLowerCase();
+}
+
 function bestKeywordMatch_(lowerName, pairs) {
   let best = null;
   for (const p of pairs) {
-    const kw = p.keyword.trim().toLowerCase();
+    const kw = foldName_(p.keyword);
     if (!kw || lowerName.indexOf(kw) < 0) continue;
-    if (!best || kw.length > best.keyword.trim().length) best = p;
+    if (!best || kw.length > foldName_(best.keyword).length) best = p;
   }
   return best;
 }

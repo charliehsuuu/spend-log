@@ -341,7 +341,7 @@ def webapp_url():
 
 def post(st, dry):
     body = {'token': secret(), 'action': 'statement', 'bank': st['bank'], 'month': st['month'],
-            'rows': [{k: r[k] for k in ('date', 'amount', 'merchant', 'card') if k in r} for r in st['rows']],
+            'rows': [{k: r[k] for k in ('date', 'amount', 'merchant', 'card', 'fee') if k in r} for r in st['rows']],
             'dryRun': dry}
     req = urllib.request.Request(webapp_url(), data=json.dumps(body).encode('utf-8'),
                                  headers={'Content-Type': 'application/json'})

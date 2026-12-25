@@ -153,5 +153,7 @@ function statementPool(existing, settled) {
 /** 當成捷運記的那筆，10 分鐘內就有同金額的一般消費通知信 → 其實不是捷運，改成銀行的店名、分類 */
 function notMetroPatch(txn, row, category) {
   if (txn.transit !== true || isMetroMerchant(row.merchant)) return {};
-  return { merchant: row.merchant, merchantRaw: row.merchant, category, transit: null };
+  const patch = { merchant: row.merchant, merchantRaw: row.merchant, transit: null };
+  if (txn.catManual !== true) patch.category = category; // v20：自己選的分類不蓋掉
+  return patch;
 }

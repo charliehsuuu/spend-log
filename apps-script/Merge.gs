@@ -74,6 +74,13 @@ function classifyMerged(applePayName, bankName, storeType, userRules, defaultKey
 }
 
 /**
+ * v20（2026/12/25 Charlie）：可以自動換分類嗎？原本是「其他」、而且不是 Charlie 在 App 自己選的（catManual）。
+ */
+function canReclassify(txn) {
+  return txn.category === '其他' && txn.catManual !== true;
+}
+
+/**
  * 信件列併進既有的 Apple Pay 交易：補上銀行資訊。
  * 店名保留 Apple Pay 的；銀行有中文店名、Apple Pay 只有英文時改用銀行的（v19），在 App 改過店名的不動。
  * 分類原本是「其他」才換成 reclassified（classifyMerged 的結果）。
@@ -87,7 +94,7 @@ function mergePatchForApplePay(applePayTxn, emailRow, emailMsgId, reclassified) 
     merged: true,
   };
   if (applePayTxn.merchant === applePayTxn.merchantRaw && preferBankName(applePayTxn.merchant, emailRow.merchant)) patch.merchant = emailRow.merchant;
-  if (applePayTxn.category === '其他' && reclassified && reclassified !== '其他') patch.category = reclassified;
+  if (canReclassify(applePayTxn) && reclassified && reclassified !== '其他') patch.category = reclassified;
   return patch;
 }
 
@@ -117,6 +124,6 @@ function mergePatchForEmail(emailTxn, applePayTxn, reclassified) {
     emailMerchant: bankName,
     merged: true,
   };
-  if (emailTxn.category === '其他' && reclassified && reclassified !== '其他') patch.category = reclassified;
+  if (canReclassify(emailTxn) && reclassified && reclassified !== '其他') patch.category = reclassified;
   return patch;
 }

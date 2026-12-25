@@ -27,6 +27,8 @@ function doPost(e) {
   if (body.action === 'statement') return handleStatement_(body);
   if (body.action === 'orders') return handleImport_(body, importOrders_);
   if (body.action === 'invoices') return handleImport_(body, importInvoices_);
+  if (body.action === 'receipts') return handleImport_(body, importReceipts_);
+  if (body.action === 'backfill') return handleBackfill_(body);
   if (body.action === 'bank_push' || body.action === 'esun_push' || (!body.action && looksLikeBankPush(body))) {
     return body.action === 'esun_push' || pushKind(bankPushText_(body)) === 'esun' ? handleEsunPush_(body) : handleBankPush_(body);
   }
@@ -315,6 +317,7 @@ function handleStatement_(body) {
       category: classifyTxn(aliasName(row.merchant), '', userRules).category,
       status: done[row.id] ? 'imported' : match ? 'matched' : 'new',
       match,
+      fee: row.fee || 0, // v21：amount 裡的國外交易服務費
       diff, // 配到的那筆日期差幾天（試跑清單標「差 N 天」用）
     }));
     const count = (st) => rows.filter((r) => r.status === st).length;
@@ -333,7 +336,8 @@ function handleStatement_(body) {
       } else if (r.status === 'new') {
         updates[`txns/${r.id}`] = Object.assign(statementTxn(parsed.month, r, r.category, r.name), { createdAt: { '.sv': 'timestamp' } });
       } else {
-        const fill = statementFillPatch(existing.find((t) => t.id === r.match), r);
+        const hit = existing.find((t) => t.id === r.match);
+        const fill = Object.assign({}, statementFillPatch(hit, r), statementFeePatch(hit, r));
         Object.keys(fill).forEach((k) => { updates[`txns/${r.match}/${k}`] = fill[k]; });
       }
       updates[`meta/statementRows/${r.id}`] = r.match || true;

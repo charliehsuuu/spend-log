@@ -68,10 +68,13 @@ function parseStatementPayload(body) {
     if (!merchant) return fail(`第 ${i + 1} 筆沒有店名`);
     const card = bank.cards ? (bank.cards.indexOf(String(r.card)) >= 0 ? String(r.card) : '') : bank.card;
     if (!card) return fail(`第 ${i + 1} 筆卡別不對`);
+    // v21：amount 已含國外交易服務費時，fee 是其中的服務費（刷卡通知只有消費金額，比對要扣掉）
+    const fee = r.fee === undefined ? 0 : r.fee;
+    if (!Number.isInteger(fee) || fee < 0 || (fee > 0 && fee >= amount)) return fail(`第 ${i + 1} 筆服務費不對`);
     const base = `s_${card}_${date.replace(/-/g, '')}_${amount < 0 ? 'n' + -amount : amount}_${fnv1a8_(merchant)}`;
     const k = seen[base] || 0;
     seen[base] = k + 1;
-    rows.push({ id: `${base}_${k}`, date, amount, merchant, card });
+    rows.push(Object.assign({ id: `${base}_${k}`, date, amount, merchant, card }, fee ? { fee } : {}));
   }
   return { ok: true, bank: b.bank, month: b.month, rows };
 }
@@ -93,7 +96,9 @@ function statementCardMatch_(txnCard, rowCard) {
 /**
  * 帳單的每一筆，找 App 裡是不是已經有同一筆消費（通知信、Apple Pay、手動記的）：
  * 同一張卡、同金額，日期差見 STATEMENT_MATCH_DAYS；每筆既有交易只配一次，日期最接近的優先。
- * @param {{id, date, amount, card}[]} rows      parseStatementPayload 的 rows
+ * v21（2026/12/25 Charlie：重複記帳一定要修掉）：有國外交易服務費的（348＋5＝353），刷卡通知記的是 348，
+ *   所以先用扣掉服務費的金額配完整份帳單，還配不到的才用含服務費的金額配（例：自己用＋記了總額）。
+ * @param {{id, date, amount, card, fee?}[]} rows      parseStatementPayload 的 rows
  * @param {{id, date, amount, card, source}[]} existing  這段期間 App 裡的交易
  * @param {Object=} claimed  { 既有交易 id: true }：已經被其他期帳單配過的，不再拿來配（見 claimedTxnIds）
  * @return {{row: Object, match: string|null, diff: number|null}[]}  match = 配到的既有交易 id；diff = 日期差幾天
@@ -103,13 +108,14 @@ function matchStatementRows(rows, existing, claimed) {
   Object.keys(claimed || {}).forEach((id) => { used[id] = true; });
   const pool = (existing || []).filter((t) => t && t.id && t.source !== 'recurring' && t.source !== 'statement');
   const out = rows.map((row) => ({ row, match: null, diff: null }));
-  STATEMENT_MATCH_DAYS.forEach((maxDiff) => {
+  const pass = (maxDiff, gross) => {
     out.forEach((o) => {
-      if (o.match) return;
+      if (o.match || (gross && !o.row.fee)) return;
+      const want = gross ? o.row.amount : o.row.amount - (o.row.fee || 0);
       let best = null;
       let bestDiff = Infinity;
       pool.forEach((t) => {
-        if (used[t.id] || !statementCardMatch_(t.card, o.row.card) || Math.round(Number(t.amount)) !== o.row.amount) return;
+        if (used[t.id] || !statementCardMatch_(t.card, o.row.card) || Math.round(Number(t.amount)) !== want) return;
         const diff = Math.abs(dayNum_(String(t.date).slice(0, 10)) - dayNum_(o.row.date));
         if (diff <= maxDiff && diff < bestDiff) {
           best = t;
@@ -122,7 +128,9 @@ function matchStatementRows(rows, existing, claimed) {
         o.diff = bestDiff;
       }
     });
-  });
+  };
+  STATEMENT_MATCH_DAYS.forEach((d) => pass(d, false));
+  STATEMENT_MATCH_DAYS.forEach((d) => pass(d, true));
   return out;
 }
 
@@ -143,6 +151,12 @@ function claimedTxnIds(statementRows, ownRows) {
     if (!own[k] && typeof v === 'string' && v) claimed[v] = true;
   });
   return claimed;
+}
+
+/** v21：配到的那筆金額不含國外交易服務費 → 改成帳單的實際金額（含服務費）；其他情況金額不動 */
+function statementFeePatch(txn, row) {
+  if (!txn || !row.fee || Math.round(Number(txn.amount)) !== row.amount - row.fee) return {};
+  return { amount: row.amount };
 }
 
 /** 帳單的一筆 → 要寫進 Firebase 的交易（createdAt 由呼叫端加） */

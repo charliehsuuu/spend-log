@@ -28,6 +28,12 @@ function importFromGmail() {
     } catch (err) {
       console.error(JSON.stringify({ event: 'invoices_error', reason: String((err && err.message) || err).slice(0, 300) }));
     }
+    // v21：用 Uber Eats、Google Play 收據補店名和分類（Receipts.gs；要在刷卡之後）
+    try {
+      importReceipts_({ dryRun: false });
+    } catch (err) {
+      console.error(JSON.stringify({ event: 'receipts_error', reason: String((err && err.message) || err).slice(0, 300) }));
+    }
     return result;
   } finally {
     lock.releaseLock();
