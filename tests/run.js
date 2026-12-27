@@ -1480,6 +1480,16 @@ test('回答不是捷運 → 不顯示，但之後再搭還是會顯示；3 天�
   assert.strictEqual(wait({ a: { at: '2026-12-26T09:00', hasAmount: true } }, [], {}, now).length, 0);
   assert.deepStrictEqual([wait(null, null, null, now), wait(tapsOf('2026-12-26T23:50', '2026-12-27T00:15'), [], {}, '2026-12-27T01:00')[0].date], [[], '2026-12-26T23:59']);
 });
+test('是捷運只問一次；同一天又搭才再問；之後按「不是捷運」不會動到已經確認的那趟（1.16.1）', () => {
+  const now = '2026-12-26T20:00';
+  const w2 = (taps, not, yes) => plain(CF.metroPending(taps, [], not, now, yes));
+  const one = tapsOf('2026-12-26T09:00', '2026-12-26T09:20');
+  const two = tapsOf('2026-12-26T09:00', '2026-12-26T09:20', '2026-12-26T18:00', '2026-12-26T18:20');
+  const yes = { '2026-12-26': '2026-12-26T09:20' };
+  assert.deepStrictEqual([w2(one, {}, {})[0].sure, w2(one, {}, yes)[0].sure, w2(two, {}, yes)[0].sure], [false, true, false]);
+  const r = w2(two, { '2026-12-26': '2026-12-26T18:20' }, yes);
+  assert.deepStrictEqual([r[0].trips.length, r[0].lastAt, r[0].sure], [1, '2026-12-26T09:20', true]);
+});
 
 console.log(`\n${passed} 通過，${failed} 失敗`);
 process.exit(failed ? 1 : 0);

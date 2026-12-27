@@ -128,9 +128,11 @@
    * @param {Object[]} txns        最近的交易
    * @param {Object|null} notMetro /meta/notMetro：{ 日期: 回答「不是捷運」時那天最後一次感應的時間 }
    * @param {string} now           台灣時間
-   * @return {{day, date, trips: {in: string, out: string}[], lastAt: string, ask: boolean}[]}  out 空的 = 少感應到一次
+   * @param {Object=} isMetro       /meta/isMetro（1.16.1）：{ 日期: 回答「是捷運」時那天最後一次感應的時間 }；之後又搭才再問
+   * @return {{day, date, trips: {in: string, out: string}[], lastAt: string, ask: boolean, sure: boolean}[]}  out 空的 = 少感應到一次
    */
-  function metroPending(taps, txns, notMetro, now) {
+  function metroPending(taps, txns, notMetro, now, isMetro) {
+    const yes = isMetro || {};
     const known = {};
     (txns || []).forEach((t) => { if (isMetroTxn(t)) known[metroDay(t.date)] = true; });
     const days = {};
@@ -139,7 +141,7 @@
       .map((x) => x.at).sort()
       .forEach((at) => {
         const day = metroDay(at);
-        if (known[day] || (notMetro && notMetro[day] && at <= notMetro[day])) return;
+        if (known[day] || (notMetro && notMetro[day] && at <= notMetro[day] && !(at <= yes[day]))) return; // 已經說「是捷運」的那幾次留著
         const trips = (days[day] = days[day] || []);
         const last = trips[trips.length - 1];
         if (last && !last.out && minutesOf(at) - minutesOf(last.in) <= METRO_TRIP_MIN) last.out = at;
@@ -151,7 +153,7 @@
       if (!trips.length) return null;
       const last = trips[trips.length - 1];
       const lastAt = last.out || last.in;
-      return { day, date: lastAt.slice(0, 10) === day ? lastAt : `${day}T23:59`, trips, lastAt, ask: minutesOf(now) - minutesOf(lastAt) > METRO_ASK_MIN };
+      return { day, date: lastAt.slice(0, 10) === day ? lastAt : `${day}T23:59`, trips, lastAt, ask: minutesOf(now) - minutesOf(lastAt) > METRO_ASK_MIN, sure: lastAt <= yes[day] };
     }).filter(Boolean);
   }
 

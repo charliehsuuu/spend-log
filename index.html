@@ -540,10 +540,11 @@ input, select { font: inherit; color: inherit; font-size: 16px; }
     <p id="metro-sub" class="note" style="margin-bottom:16px"></p>
     <div class="dialog-actions">
       <button id="metro-not" class="btn">不是捷運</button>
-      <button id="metro-ok" class="btn btn-solid">知道了</button>
+      <button id="metro-yes" class="btn btn-solid">是捷運</button>
+      <button id="metro-ok" class="btn btn-solid">關閉</button>
       <button id="metro-fill" class="btn btn-solid">補金額</button>
     </div>
-    <button id="metro-close" class="link-btn">再等等看</button>
+    <button id="metro-close" class="link-btn">之後再說</button>
   </div>
 </div>
 
@@ -566,7 +567,7 @@ const firebaseConfig = {
   appId: '1:833479142427:web:1d2bb46bbb4e5093065cbe',
 };
 
-const APP_VERSION = '1.16.0';
+const APP_VERSION = '1.16.1';
 const TZ = 'Asia/Taipei';
 
 const CATEGORIES = [
@@ -729,6 +730,8 @@ const state = {
   tapsUnsub: null,
   notMetro: null, // /users/{uid}/meta/notMetro：回答過「不是捷運」的日子
   notMetroUnsub: null,
+  isMetro: null, // /users/{uid}/meta/isMetro：回答過「是捷運」的日子（1.16.1，只問一次）
+  isMetroUnsub: null,
 };
 let auth, db, chart;
 let chartEmpty = true;
@@ -1182,13 +1185,19 @@ function listenConfirm() {
     renderBudget();
     renderList();
   }, (err) => console.error('NotMetro read error:', err));
+  state.isMetroUnsub = onValue(isMetroRef(), (snap) => {
+    state.isMetro = snap.val() || {};
+    renderBudget();
+    renderList();
+  }, (err) => console.error('IsMetro read error:', err));
 }
 const notMetroRef = () => ref(db, `users/${state.user.uid}/meta/notMetro`);
+const isMetroRef = () => ref(db, `users/${state.user.uid}/meta/isMetro`);
 
 /** 搭了捷運、還沒有金額的日子；資料還沒讀齊回空的，免得閃一下 */
 function metroWaits() {
-  if (typeof SpendConfirm === 'undefined' || !SpendConfirm.metroPending || !state.recentReady || !state.taps || !state.notMetro) return [];
-  return SpendConfirm.metroPending(state.taps, state.recent, state.notMetro, taipeiNow());
+  if (typeof SpendConfirm === 'undefined' || !SpendConfirm.metroPending || !state.recentReady || !state.taps || !state.notMetro || !state.isMetro) return [];
+  return SpendConfirm.metroPending(state.taps, state.recent, state.notMetro, taipeiNow(), state.isMetro);
 }
 
 function stopConfirm() {
@@ -1196,11 +1205,13 @@ function stopConfirm() {
   if (state.ordUnsub) { state.ordUnsub(); state.ordUnsub = null; }
   if (state.tapsUnsub) { state.tapsUnsub(); state.tapsUnsub = null; }
   if (state.notMetroUnsub) { state.notMetroUnsub(); state.notMetroUnsub = null; }
+  if (state.isMetroUnsub) { state.isMetroUnsub(); state.isMetroUnsub = null; }
   state.recent = [];
   state.recentReady = false;
   state.orders = null;
   state.taps = null;
   state.notMetro = null;
+  state.isMetro = null;
 }
 
 // 福委墊款（1.9.0）：用分類查所有月份的，這樣上個月墊、還沒請款的也看得到
@@ -1767,7 +1778,7 @@ function metroWaitRow(w) {
   return `<button class="txn wait" data-metro-day="${esc(w.day)}">
     <span class="cat-ico">🚇</span>
     <div><div class="title">台北捷運</div><div class="sub">交通・${w.trips.length} 趟・${esc(w.date.slice(11, 16))}</div></div>
-    <div class="amt"><span class="wait-pill">待確認</span></div>
+    <div class="amt"><span class="wait-pill">${w.sure && !w.ask ? '等中信金額' : '待確認'}</span></div>
   </button>`;
 }
 
@@ -1779,19 +1790,37 @@ function openMetro(day) {
   const [, m, d] = day.split('-').map(Number);
   $('#metro-title').textContent = `${m} 月 ${d} 日搭了 ${w.trips.length} 趟捷運`;
   $('#metro-trips').innerHTML = w.trips.map((t, i) => `<li><small>第 ${i + 1} 趟</small><span class="num">${esc(t.in.slice(11, 16))}${t.out ? ` → ${esc(t.out.slice(11, 16))}` : ''}</span></li>`).join('');
-  $('#metro-sub').textContent = w.ask ? '超過 3 天還沒收到中信的車資通知，可以自己補金額。' : '金額要等中信通知，通常隔天凌晨會自動補上，不用自己記。';
+  $('#metro-sub').textContent = w.ask ? '超過 3 天還沒收到中信的車資通知，可以自己補金額。' : w.sure ? '金額要等中信通知，通常隔天凌晨會自動補上，不用再按什麼。'
+    : '這是捷運嗎？按一次就會記住。金額等中信通知，通常隔天凌晨會自動補上。';
   // 3 天內先等中信，不給補金額，免得自己記的金額跟銀行不同變成兩筆
-  $('#metro-ok').hidden = w.ask;
+  // 「是捷運」按過就只剩關閉，不會再不小心按到「不是捷運」（1.16.1，2026/12/27 Charlie）
+  const settled = w.sure && !w.ask;
+  $('#metro-not').hidden = settled;
+  $('#metro-yes').hidden = settled || w.ask;
+  $('#metro-ok').hidden = !settled;
   $('#metro-fill').hidden = !w.ask;
-  $('#metro-close').hidden = !w.ask;
+  $('#metro-close').hidden = settled;
   openOverlay('#ov-metro');
 }
 /** 不是捷運 → 記住那天到最後一次感應為止都不算；之後再感應還是會顯示 */
-function answerNotMetro(day) {
+async function answerNotMetro(day) {
   const w = metroWaits().find((x) => x.day === day);
   if (!w) return;
+  const [, m, d] = day.split('-').map(Number);
+  const ok = await confirmDialog('確定不是捷運？', `${m} 月 ${d} 日這筆會從明細拿掉。\n如果中信之後真的有扣捷運車資，還是會自動記。`, '不是捷運');
+  if (!ok) return;
+  // 3 天沒入帳才會問到已經說過「是捷運」的 → 改答案，把之前的回答一起拿掉
+  if (w.ask) update(isMetroRef(), { [day]: null }).catch((err) => console.error('IsMetro clear error:', err));
   update(notMetroRef(), { [day]: w.lastAt })
     .then(() => toast('好，這筆不顯示了'))
+    .catch((err) => toast('更新失敗：' + (err.code || err.message)));
+}
+/** 是捷運 → 記住，之後不再問；同一天又搭（新的感應）才再問一次 */
+function answerIsMetro(day) {
+  const w = metroWaits().find((x) => x.day === day);
+  if (!w) return;
+  update(isMetroRef(), { [day]: w.lastAt })
+    .then(() => toast('記住了，等中信通知金額'))
     .catch((err) => toast('更新失敗：' + (err.code || err.message)));
 }
 /** 補金額 → 打開記一筆，帶入台北捷運、交通、LINE Pay 卡、搭車時間；之後銀行資料晚到會合併，不會多一筆 */
@@ -2065,10 +2094,11 @@ $('#edit-del').addEventListener('click', async () => {
   toast('已刪除');
 });
 
-function confirmDialog(title, body) {
+function confirmDialog(title, body, okText = '刪除') {
   return new Promise((resolve) => {
     $('#dlg-title').textContent = title;
     $('#dlg-body').textContent = body;
+    $('#dlg-ok').textContent = okText;
     openOverlay('#ov-confirm');
     const done = (v) => {
       $('#dlg-ok').onclick = null;
@@ -2126,6 +2156,7 @@ $('#bud-form').addEventListener('submit', (e) => {
 renderBudgetForm();
 renderMealPrefs();
 $('#metro-ok').onclick = $('#metro-close').onclick = () => closeOverlay('#ov-metro');
+$('#metro-yes').onclick = () => { closeOverlay('#ov-metro'); answerIsMetro(metroOpen); };
 $('#metro-not').onclick = () => { closeOverlay('#ov-metro'); answerNotMetro(metroOpen); };
 $('#metro-fill').onclick = () => { closeOverlay('#ov-metro'); fillMetro(metroOpen); };
 $('#txn-list').addEventListener('click', (e) => {
