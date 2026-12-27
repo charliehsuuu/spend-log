@@ -1452,5 +1452,34 @@ test('連續兩天同金額 → 各記各的，信和帳單都不會配錯、多
   assert.deepStrictEqual([w.list().map((t) => t.date), r.rows.map((x) => x.diff)], [['2026-12-25T23:59', '2026-12-26T23:59'], [0, 0]]);
 });
 
+// ---------- 1.16.0：捷運金額待確認（confirm.js）----------
+console.log('Metro pending 1.16.0');
+const tapsOf = (...at) => Object.fromEntries(at.map((a, i) => [String(i), { at: a, hasAmount: false, card: 'unknown' }]));
+const wait = (taps, txns, not, now) => plain(CF.metroPending(taps, txns, not, now));
+test('一天兩趟 → 只有一筆待確認，時間是最後一次出站；剛進站還不顯示', () => {
+  const t = tapsOf('2026-12-26T15:38', '2026-12-26T15:59', '2026-12-26T16:44', '2026-12-26T17:12');
+  const r = wait(t, [], {}, '2026-12-26T17:20');
+  assert.deepStrictEqual([r.length, r[0].day, r[0].date, r[0].trips.length, r[0].ask], [1, '2026-12-26', '2026-12-26T17:12', 2, false]);
+  assert.strictEqual(wait(tapsOf('2026-12-26T15:38'), [], {}, '2026-12-26T15:50').length, 0);
+  assert.strictEqual(wait(tapsOf('2026-12-26T15:38'), [], {}, '2026-12-26T18:30').length, 1);
+});
+test('那天的捷運入帳出現 → 待確認消失；別天的、像捷運的店名不影響', () => {
+  const t = tapsOf('2026-12-26T16:44', '2026-12-26T17:12');
+  const now = '2026-12-27T09:00';
+  for (const x of [{ merchant: '台北捷運', date: '2026-12-26T17:12' }, { merchant: '臺北大眾捷運股份有限公', date: '2026-12-26T23:59' }, { merchant: '我改的', metroGuess: true, date: '2026-12-26T17:12' }, { merchant: '台北捷運', date: '2026-12-27T02:12' }]) {
+    assert.strictEqual(wait(t, [x], {}, now).length, 0, JSON.stringify(x));
+  }
+  for (const x of [{ merchant: '台北捷運', date: '2026-12-25T17:12' }, { merchant: '連支＊美芝城 捷運新埔', date: '2026-12-26T08:00' }]) assert.strictEqual(wait(t, [x], {}, now).length, 1);
+});
+test('回答不是捷運 → 不顯示，但之後再搭還是會顯示；3 天沒入帳才問；有金額的感應不算', () => {
+  const t = tapsOf('2026-12-26T09:00', '2026-12-26T09:20', '2026-12-26T18:00', '2026-12-26T18:20');
+  const now = '2026-12-26T20:00';
+  assert.strictEqual(wait(t, [], { '2026-12-26': '2026-12-26T18:20' }, now).length, 0);
+  assert.strictEqual(wait(t, [], { '2026-12-26': '2026-12-26T09:20' }, now)[0].trips.length, 1);
+  assert.deepStrictEqual([wait(t, [], {}, '2026-12-29T18:00')[0].ask, wait(t, [], {}, '2026-12-29T18:21')[0].ask], [false, true]);
+  assert.strictEqual(wait({ a: { at: '2026-12-26T09:00', hasAmount: true } }, [], {}, now).length, 0);
+  assert.deepStrictEqual([wait(null, null, null, now), wait(tapsOf('2026-12-26T23:50', '2026-12-27T00:15'), [], {}, '2026-12-27T01:00')[0].date], [[], '2026-12-26T23:59']);
+});
+
 console.log(`\n${passed} 通過，${failed} 失敗`);
 process.exit(failed ? 1 : 0);

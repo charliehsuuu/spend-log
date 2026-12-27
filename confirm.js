@@ -102,6 +102,59 @@
     return out.sort((a, b) => String(b.txn.date).localeCompare(String(a.txn.date)));
   }
 
+  // ===== 捷運「金額待確認」（1.16.0，2026/12/27 Charlie）=====
+  // iPhone 感應進出站時沒有店名、沒有金額，只在 meta/noMerchantTaps 留時間；車資要等中信隔天凌晨合成一筆入帳。
+  // 這裡只算「哪一天要先顯示待確認」，不寫帳本：那天的捷運入帳一出現，就自動不顯示了。
+  const METRO_TRIP_MIN = 150; // 進站到出站最多隔多久算同一趟（跟 apps-script/Metro.gs 一樣）
+  const METRO_DAY_START_MIN = 4 * 60; // 凌晨 4 點前算前一天
+  const METRO_ASK_MIN = 3 * 24 * 60; // 搭完 3 天還沒入帳 → 請你確認
+
+  const pad2 = (x) => String(x).padStart(2, '0');
+  /** 'YYYY-MM-DDTHH:mm' → 算哪一天的捷運 */
+  function metroDay(at) {
+    const d = new Date((minutesOf(at) - METRO_DAY_START_MIN) * 60000);
+    return Number.isFinite(d.getTime()) ? `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())}` : '';
+  }
+
+  /** 是不是捷運車資（銀行寫的店名、系統或自己記的「台北捷運」）；「美芝城 捷運新埔」這種店名不算 */
+  function isMetroTxn(t) {
+    return !!t && (t.metroGuess === true || /^台北捷運/.test(t.merchant || '')
+      || [t.merchant, t.merchantRaw, t.emailMerchant].some((n) => /[臺台]北大眾捷運/.test(n || '')));
+  }
+
+  /**
+   * 搭了捷運、還沒有金額的日子（一天一筆，新的在前）。
+   * @param {Object|null} taps     /meta/noMerchantTaps
+   * @param {Object[]} txns        最近的交易
+   * @param {Object|null} notMetro /meta/notMetro：{ 日期: 回答「不是捷運」時那天最後一次感應的時間 }
+   * @param {string} now           台灣時間
+   * @return {{day, date, trips: {in: string, out: string}[], lastAt: string, ask: boolean}[]}  out 空的 = 少感應到一次
+   */
+  function metroPending(taps, txns, notMetro, now) {
+    const known = {};
+    (txns || []).forEach((t) => { if (isMetroTxn(t)) known[metroDay(t.date)] = true; });
+    const days = {};
+    Object.values(taps || {})
+      .filter((x) => x && !x.hasAmount && Number.isFinite(minutesOf(x.at)))
+      .map((x) => x.at).sort()
+      .forEach((at) => {
+        const day = metroDay(at);
+        if (known[day] || (notMetro && notMetro[day] && at <= notMetro[day])) return;
+        const trips = (days[day] = days[day] || []);
+        const last = trips[trips.length - 1];
+        if (last && !last.out && minutesOf(at) - minutesOf(last.in) <= METRO_TRIP_MIN) last.out = at;
+        else trips.push({ in: at, out: '' });
+      });
+    return Object.keys(days).sort().reverse().map((day) => {
+      // 剛進站、還沒出站 → 先不算；超過 150 分鐘沒有出站 → 少感應到一次，照樣算一趟
+      const trips = days[day].filter((t) => t.out || minutesOf(now) - minutesOf(t.in) > METRO_TRIP_MIN);
+      if (!trips.length) return null;
+      const last = trips[trips.length - 1];
+      const lastAt = last.out || last.in;
+      return { day, date: lastAt.slice(0, 10) === day ? lastAt : `${day}T23:59`, trips, lastAt, ask: minutesOf(now) - minutesOf(lastAt) > METRO_ASK_MIN };
+    }).filter(Boolean);
+  }
+
   /** 品項的一行說明：「科克蘭 三層抽取式衛生紙… ×4」 */
   function itemsText(o, max) {
     const items = (o && o.items) || [];
@@ -110,5 +163,5 @@
     return items.length > n ? `${s} 等 ${items.length} 樣` : s;
   }
 
-  root.SpendConfirm = { DEPT_QTY, ORDER_MATCH_MIN, MANUAL_MERGE_SINCE, CTBC_CARDS, FEE_BANKS, isShop, matchOrder, looksDept, needsReconcile, isAnnualFee, feeBank, questions, itemsText };
+  root.SpendConfirm = { DEPT_QTY, ORDER_MATCH_MIN, MANUAL_MERGE_SINCE, CTBC_CARDS, FEE_BANKS, isShop, matchOrder, looksDept, needsReconcile, isAnnualFee, feeBank, questions, itemsText, metroPending, isMetroTxn };
 })(typeof window !== 'undefined' ? window : globalThis);

@@ -203,6 +203,16 @@ input, select { font: inherit; color: inherit; font-size: 16px; }
 .txn .sub { font-size: 13px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .txn .amt { text-align: right; font-weight: 800; white-space: nowrap; }
 .txn .amt small { display: block; font-size: 13px; font-weight: 400; }
+/* 捷運金額待確認（1.16.0）：虛線框＋緩緩流動的光，看得出還沒定案 */
+.txn.wait .cat-ico { background: linear-gradient(135deg, #e4f4fe, #f3f9ff); box-shadow: inset 0 0 0 1.5px #a9d8f3; animation: float 3.2s ease-in-out infinite; }
+.txn.wait .title { color: #40506a; }
+.wait-pill { display: inline-block; padding: 4px 11px; border-radius: 999px; font-size: 13px; font-weight: 800; color: #1d5f86; background: linear-gradient(100deg, #dcf0fc 35%, #ffffff 50%, #dcf0fc 65%) 0 0 / 250% 100%; box-shadow: 0 2px 0 #b9dcf0, inset 0 1px 0 rgba(255, 255, 255, .9); animation: sheen 3.2s ease-in-out infinite; }
+@keyframes sheen { from { background-position: 130% 0; } to { background-position: -30% 0; } }
+.metro-trips { list-style: none; margin: 14px 0 12px; display: grid; gap: 8px; }
+.metro-trips li { display: flex; align-items: center; gap: 10px; padding: 10px 14px; border-radius: 14px; background: linear-gradient(135deg, #eef7fe, #f7fbff); box-shadow: var(--hi), 0 2px 0 #dbeaf5; font-weight: 700; animation: rise .35s ease-out both; }
+.metro-trips li:nth-child(2) { animation-delay: .06s; }
+.metro-trips li:nth-child(n+3) { animation-delay: .12s; }
+.metro-trips small { color: var(--muted); font-weight: 600; margin-right: auto; }
 
 /* 設定 */
 .card-title { font-size: 17px; font-weight: 800; margin-bottom: 4px; }
@@ -521,6 +531,22 @@ input, select { font: inherit; color: inherit; font-size: 16px; }
   </div>
 </div>
 
+<!-- 捷運金額待確認（1.16.0） -->
+<div id="ov-metro" class="overlay center" hidden>
+  <div class="dialog" role="dialog" aria-labelledby="metro-title" aria-describedby="metro-sub">
+    <div class="meal-emoji" aria-hidden="true">🚇</div>
+    <h3 id="metro-title"></h3>
+    <ul id="metro-trips" class="metro-trips"></ul>
+    <p id="metro-sub" class="note" style="margin-bottom:16px"></p>
+    <div class="dialog-actions">
+      <button id="metro-not" class="btn">不是捷運</button>
+      <button id="metro-ok" class="btn btn-solid">知道了</button>
+      <button id="metro-fill" class="btn btn-solid">補金額</button>
+    </div>
+    <button id="metro-close" class="link-btn">再等等看</button>
+  </div>
+</div>
+
 <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
 <noscript><p class="empty">請開啟 JavaScript 才能使用。</p></noscript>
@@ -540,7 +566,7 @@ const firebaseConfig = {
   appId: '1:833479142427:web:1d2bb46bbb4e5093065cbe',
 };
 
-const APP_VERSION = '1.15.0';
+const APP_VERSION = '1.16.0';
 const TZ = 'Asia/Taipei';
 
 const CATEGORIES = [
@@ -699,6 +725,10 @@ const state = {
   recentUnsub: null,
   orders: null, // /users/{uid}/orders：網購訂單的品項（Apps Script 讀訂單信寫的）
   ordUnsub: null,
+  taps: null, // /users/{uid}/meta/noMerchantTaps：沒有店名、金額的感應（捷運「金額待確認」用）
+  tapsUnsub: null,
+  notMetro: null, // /users/{uid}/meta/notMetro：回答過「不是捷運」的日子
+  notMetroUnsub: null,
 };
 let auth, db, chart;
 let chartEmpty = true;
@@ -906,6 +936,7 @@ function normalize(id, t) {
     cardName: String(t.cardName || ''),
     emailMerchant: String(t.emailMerchant || ''),
     reimbursed: !!t.reimbursed,
+    metroGuess: t.metroGuess === true,
     confirmed: !!t.confirmed, // 「請你確認」回答過了（1.10.0）
   };
 }
@@ -1131,19 +1162,45 @@ function listenConfirm() {
     const list = [];
     snap.forEach((child) => { list.push(normalize(child.key, child.val())); });
     state.recent = list;
+    state.recentReady = true;
     renderBudget();
+    renderList();
   }, (err) => console.error('Recent read error:', err));
   state.ordUnsub = onValue(ref(db, `users/${state.user.uid}/orders`), (snap) => {
     state.orders = snap.val() || {};
     renderBudget();
   }, (err) => console.error('Orders read error:', err));
+  // 捷運金額待確認（1.16.0）：只看最近 55 天，比交易的 60 天短，才不會有感應卻查不到那天的入帳
+  const from = shiftLocal(taipeiNow(), -55 * 24 * 60).replace(/\D/g, '');
+  state.tapsUnsub = onValue(query(ref(db, `users/${state.user.uid}/meta/noMerchantTaps`), orderByKey(), startAt(from)), (snap) => {
+    state.taps = snap.val() || {};
+    renderBudget();
+    renderList();
+  }, (err) => console.error('Taps read error:', err));
+  state.notMetroUnsub = onValue(notMetroRef(), (snap) => {
+    state.notMetro = snap.val() || {};
+    renderBudget();
+    renderList();
+  }, (err) => console.error('NotMetro read error:', err));
+}
+const notMetroRef = () => ref(db, `users/${state.user.uid}/meta/notMetro`);
+
+/** 搭了捷運、還沒有金額的日子；資料還沒讀齊回空的，免得閃一下 */
+function metroWaits() {
+  if (typeof SpendConfirm === 'undefined' || !SpendConfirm.metroPending || !state.recentReady || !state.taps || !state.notMetro) return [];
+  return SpendConfirm.metroPending(state.taps, state.recent, state.notMetro, taipeiNow());
 }
 
 function stopConfirm() {
   if (state.recentUnsub) { state.recentUnsub(); state.recentUnsub = null; }
   if (state.ordUnsub) { state.ordUnsub(); state.ordUnsub = null; }
+  if (state.tapsUnsub) { state.tapsUnsub(); state.tapsUnsub = null; }
+  if (state.notMetroUnsub) { state.notMetroUnsub(); state.notMetroUnsub = null; }
   state.recent = [];
+  state.recentReady = false;
   state.orders = null;
+  state.taps = null;
+  state.notMetro = null;
 }
 
 // 福委墊款（1.9.0）：用分類查所有月份的，這樣上個月墊、還沒請款的也看得到
@@ -1431,12 +1488,13 @@ function renderBudget() {
   const adv = SpendBudget.advanceSummary(state.advances, state.txns, state.ym);
   const hasAdv = adv.pending.items.length || adv.done.items.length;
   const qs = typeof SpendConfirm !== 'undefined' ? SpendConfirm.questions(state.recent, state.orders, taipeiNow()) : [];
+  const asks = metroWaits().filter((w) => w.ask);
   const fuel = state.fuel ? SpendBudget.fuelSummary(state.fuel, state.txns, state.ym) : null;
   const hasFuel = !!fuel && (fuel.count > 0 || fuel.prev.count > 0);
-  if (!state.txns.length && !rem && !hasAdv && !qs.length && !hasFuel) { box.innerHTML = ''; box.hidden = true; return; }
+  if (!state.txns.length && !rem && !hasAdv && !qs.length && !asks.length && !hasFuel) { box.innerHTML = ''; box.hidden = true; return; }
   const m = SpendBudget.summarizeMonth(state.txns, state.ym, today, state.budgets);
   const parts = [];
-  if (qs.length) parts.push(confirmBlockHTML(qs));
+  if (qs.length || asks.length) parts.push(confirmBlockHTML(qs, asks));
   if (rem) {
     const name = `玉山 ${rem.ym}`;
     parts.push(`<div class="bud-block remind">
@@ -1512,7 +1570,13 @@ function fuelBlockHTML(f) {
 }
 
 // 「🔔 請你確認」：自動判斷不出來的才問；回答完就消失
-function confirmBlockHTML(qs) {
+function confirmBlockHTML(qs, asks) {
+  const metroRow = (w) => `<li class="cf-item">
+      <div class="cf-line"><span>${esc(advDayLabel(w.day))} 台北捷運 <small>${w.trips.length} 趟</small></span><span class="wait-pill">待確認</span></div>
+      <div class="cf-why">🚇 超過 3 天還沒收到中信的車資通知</div>
+      <div class="cf-acts"><button type="button" class="btn cf-btn" data-metro-not="${esc(w.day)}">不是捷運</button>
+        <button type="button" class="btn btn-solid cf-btn" data-metro-fill="${esc(w.day)}">補金額</button></div>
+    </li>`;
   const row = (q) => {
     const t = q.txn;
     const head = `<span>${esc(advDayLabel(t.date))} ${esc(displayName(t))} <small>${esc(cardText(t))}</small></span><span class="amt num">${money(t.amount)}</span>`;
@@ -1540,8 +1604,8 @@ function confirmBlockHTML(qs) {
         <div class="cf-line">${head}</div><div class="cf-why">${why}</div></button></li>`;
   };
   return `<div class="bud-block bud-confirm">
-    <div class="bud-head"><span>🔔 請你確認</span><small>${qs.length} 筆</small></div>
-    <ul class="cf-list">${qs.map(row).join('')}</ul>
+    <div class="bud-head"><span>🔔 請你確認</span><small>${qs.length + asks.length} 筆</small></div>
+    <ul class="cf-list">${asks.map(metroRow).join('')}${qs.map(row).join('')}</ul>
   </div>`;
 }
 
@@ -1674,24 +1738,66 @@ function renderList() {
     $('#filter-chip-label').textContent = `${catOf(f).emoji} ${f}`;
     $('#filter-sum').textContent = `${items.length} 筆・${money(items.reduce((s, t) => s + t.amount, 0))}`;
   }
-  if (!items.length) {
+  // 捷運金額待確認：只放進畫面，不算筆數、不算合計
+  const waits = !f || f === '交通' ? metroWaits().filter((w) => ymOf(w.day) === state.ym).map((w) => ({ wait: w, date: w.date })) : [];
+  if (!items.length && !waits.length) {
     $('#txn-list').innerHTML = `<p class="empty">${f ? '這個分類本月沒有交易' : '這個月還沒有交易<br>按右下角 ＋ 記第一筆'}</p>`;
     return;
   }
   const groups = [];
-  for (const t of items) {
+  const shown = waits.length ? [...items, ...waits].sort((a, b) => b.date.localeCompare(a.date)) : items;
+  for (const t of shown) {
     const day = t.date.slice(0, 10);
     const g = groups[groups.length - 1];
     if (g && g.day === day) g.items.push(t);
     else groups.push({ day, items: [t] });
   }
   $('#txn-list').innerHTML = groups.map((g) => {
-    const sum = SpendBudget.personal(g.items).reduce((s, t) => s + t.amount, 0); // 福委墊款不算進當天合計
+    const real = g.items.filter((t) => !t.wait);
+    const sum = SpendBudget.personal(real).reduce((s, t) => s + t.amount, 0); // 福委墊款不算進當天合計
     return `<section class="day">
-      <div class="day-head"><span>${esc(dayLabel(g.day))}</span><span class="num">${money(sum)}</span></div>
-      <div class="card">${g.items.map(txnRow).join('')}</div>
+      <div class="day-head"><span>${esc(dayLabel(g.day))}</span><span class="num">${real.length ? money(sum) : '—'}</span></div>
+      <div class="card">${g.items.map((t) => (t.wait ? metroWaitRow(t.wait) : txnRow(t))).join('')}</div>
     </section>`;
   }).join('');
+}
+
+/** 捷運金額待確認的那一列；點了看搭車時間 */
+function metroWaitRow(w) {
+  return `<button class="txn wait" data-metro-day="${esc(w.day)}">
+    <span class="cat-ico">🚇</span>
+    <div><div class="title">台北捷運</div><div class="sub">交通・${w.trips.length} 趟・${esc(w.date.slice(11, 16))}</div></div>
+    <div class="amt"><span class="wait-pill">待確認</span></div>
+  </button>`;
+}
+
+let metroOpen = '';
+function openMetro(day) {
+  const w = metroWaits().find((x) => x.day === day);
+  if (!w) return;
+  metroOpen = day;
+  const [, m, d] = day.split('-').map(Number);
+  $('#metro-title').textContent = `${m} 月 ${d} 日搭了 ${w.trips.length} 趟捷運`;
+  $('#metro-trips').innerHTML = w.trips.map((t, i) => `<li><small>第 ${i + 1} 趟</small><span class="num">${esc(t.in.slice(11, 16))}${t.out ? ` → ${esc(t.out.slice(11, 16))}` : ''}</span></li>`).join('');
+  $('#metro-sub').textContent = w.ask ? '超過 3 天還沒收到中信的車資通知，可以自己補金額。' : '金額要等中信通知，通常隔天凌晨會自動補上，不用自己記。';
+  // 3 天內先等中信，不給補金額，免得自己記的金額跟銀行不同變成兩筆
+  $('#metro-ok').hidden = w.ask;
+  $('#metro-fill').hidden = !w.ask;
+  $('#metro-close').hidden = !w.ask;
+  openOverlay('#ov-metro');
+}
+/** 不是捷運 → 記住那天到最後一次感應為止都不算；之後再感應還是會顯示 */
+function answerNotMetro(day) {
+  const w = metroWaits().find((x) => x.day === day);
+  if (!w) return;
+  update(notMetroRef(), { [day]: w.lastAt })
+    .then(() => toast('好，這筆不顯示了'))
+    .catch((err) => toast('更新失敗：' + (err.code || err.message)));
+}
+/** 補金額 → 打開記一筆，帶入台北捷運、交通、LINE Pay 卡、搭車時間；之後銀行資料晚到會合併，不會多一筆 */
+function fillMetro(day) {
+  const w = metroWaits().find((x) => x.day === day);
+  if (w) openAdd(null, w);
 }
 
 function txnRow(t) {
@@ -1785,17 +1891,18 @@ function cardSegHTML(selected) {
 }
 
 // ===== 快速記帳 =====
-const add = { amount: '', cat: null, card: 'cash', meal: null };
+const add = { amount: '', cat: null, card: 'cash', meal: null, metro: false };
 
 /** @param {{day, slot, time}=} mealItem  從三餐提醒「用現金付了，忘了記」打開：帶入餐飲、現金、那一餐的時間 */
-function openAdd(mealItem) {
+function openAdd(mealItem, metroWait) {
   const m = mealItem && mealItem.day ? mealItem : null;
   add.amount = '';
-  add.cat = m ? '餐飲' : null;
-  add.card = 'cash';
+  add.metro = !!metroWait;
+  add.cat = m ? '餐飲' : metroWait ? '交通' : null;
+  add.card = metroWait ? '0564' : 'cash';
   add.meal = m;
   $('#add-note').value = '';
-  $('#add-date').value = m ? `${m.day}T${m.time}` : taipeiNow();
+  $('#add-date').value = m ? `${m.day}T${m.time}` : metroWait ? metroWait.date : taipeiNow();
   renderAdd();
   openOverlay('#ov-add');
 }
@@ -1836,7 +1943,7 @@ $('#add-save').addEventListener('click', () => {
   const txn = {
     date,
     amount: n,
-    merchant: '',
+    merchant: add.metro && add.cat === '交通' ? '台北捷運' : '',
     merchantRaw: '',
     category: add.cat,
     card: add.card,
@@ -2004,6 +2111,10 @@ $('#budget-box').addEventListener('click', (e) => {
   const fee = e.target.closest('[data-fee-done]');
   if (fee) { doneFee(fee.dataset.feeDone); return; }
   if (e.target.closest('a[href^="tel:"]')) return; // 撥號交給手機
+  const notM = e.target.closest('[data-metro-not]');
+  if (notM) { answerNotMetro(notM.dataset.metroNot); return; }
+  const fillM = e.target.closest('[data-metro-fill]');
+  if (fillM) { fillMetro(fillM.dataset.metroFill); return; }
   if (e.target.closest('[data-fuel]')) { openCategory(SpendBudget.FUEL_CAT); return; }
   const id = e.target.closest('[data-id]')?.dataset.id;
   if (id) openEdit(id);
@@ -2014,7 +2125,12 @@ $('#bud-form').addEventListener('submit', (e) => {
 });
 renderBudgetForm();
 renderMealPrefs();
+$('#metro-ok').onclick = $('#metro-close').onclick = () => closeOverlay('#ov-metro');
+$('#metro-not').onclick = () => { closeOverlay('#ov-metro'); answerNotMetro(metroOpen); };
+$('#metro-fill').onclick = () => { closeOverlay('#ov-metro'); fillMetro(metroOpen); };
 $('#txn-list').addEventListener('click', (e) => {
+  const day = e.target.closest('[data-metro-day]')?.dataset.metroDay;
+  if (day) { openMetro(day); return; }
   const id = e.target.closest('[data-id]')?.dataset.id;
   if (id) openEdit(id);
 });
