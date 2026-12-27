@@ -119,7 +119,7 @@ function saveApplePayTxn_(parsed) {
   }
   const userRules = loadUserRules_(uid);
   const win = CONFIG.MERGE_WINDOW_MIN;
-  const candidates = txn.card === 'unknown' ? [] : fbTxnsBetween_(uid, shiftMinutes(txn.date, -win), shiftMinutes(txn.date, win));
+  const candidates = txn.card === 'unknown' ? [] : fbTxnsBetween_(uid, shiftMinutes(txn.date, -PUSH_MANUAL_MIN), shiftMinutes(txn.date, win)); // 往前多抓一天：改記到前一天的捷運（v23），比對還是只看 10 分鐘
   const email = findMergeCandidate(txn, candidates, 'email', win);
   if (email) {
     const c = classifyMerged(txn.merchant, email.merchantRaw || email.merchant, email.storeType, userRules);
@@ -277,7 +277,8 @@ function saveBankPushTxn_(parsed) {
     return { result: d.result };
   }
   const category = txn.merchant ? classifyTxn(txn.merchant, '', loadUserRules_(uid)).category : '其他';
-  const guess = metroGuessFields(txn); // v19：凌晨 2 點多的中信扣款 → 當下就標「台北捷運」
+  // v19：凌晨 2 點多的中信扣款 → 當下就標「台北捷運」；v23：日期記前一天（搭車那天）
+  const guess = metroGuessFields(txn).metroGuess ? metroGuessFields(txn, fbGet_(`users/${uid}/meta/noMerchantTaps`)) : {};
   fbPut_(`users/${uid}/txns/${txnId}`, Object.assign({}, txn, { category }, guess, { createdAt: { '.sv': 'timestamp' } }));
   return { result: guess.metroGuess ? 'metroGuess' : 'created' };
 }
@@ -309,6 +310,7 @@ function handleStatement_(body) {
     const claimed = claimedTxnIds(done, parsed.rows); // 其他期帳單配過的不再用
     const settled = fbGet_(`users/${uid}/meta/metroSettled`); // v18：核對過的捷運車資，用中信實際入帳的金額比對
     const metroUsed = {};
+    const taps = parsed.rows.some((r) => isMetroMerchant(r.merchant)) ? fbGet_(`users/${uid}/meta/noMerchantTaps`) : null;
     const rows = matchStatementRows(parsed.rows, statementPool(existing, settled), claimed).map(({ row, match, diff }) => ({
       id: row.id,
       date: row.date,
@@ -336,7 +338,7 @@ function handleStatement_(body) {
         metro.ids.forEach((x) => { metroUsed[x] = true; });
         Object.assign(updates, metroSettleUpdates(metro, { id: r.id, date: `${r.date}T12:00`, amount: r.amount, card: r.card, merchant: r.merchant }));
       } else if (r.status === 'new') {
-        updates[`txns/${r.id}`] = Object.assign(statementTxn(parsed.month, r, r.category, r.name), { createdAt: { '.sv': 'timestamp' } });
+        updates[`txns/${r.id}`] = Object.assign(statementTxn(parsed.month, r, r.category, r.name), isMetroMerchant(r.merchant) && METRO_CARDS.indexOf(String(r.card)) >= 0 ? metroStatementFields(r.date, taps) : {}, { createdAt: { '.sv': 'timestamp' } });
       } else {
         const hit = existing.find((t) => t.id === r.match);
         const fill = Object.assign({}, statementFillPatch(hit, r), statementFeePatch(hit, r));

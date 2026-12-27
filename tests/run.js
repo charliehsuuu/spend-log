@@ -1397,5 +1397,60 @@ test('國泰：12/26 以前沒記到的只列出來，不補舊帳', () => {
   assert.deepStrictEqual(plain(v.list()), before, '對得到的舊帳也不改');
 });
 
+// ---------- v23：捷運記在搭車那天 ----------
+console.log('Metro date v23');
+test('捷運扣款記在前一天最後一次感應的時間；隔天的信、帳單都不會多記一筆', () => {
+  const w = metroWorld(null, KW);
+  for (const t of ['15:38', '15:59', '16:44', '17:12']) w.tap(`2026-12-26T${t}`, '');
+  w.push('2026-12-27T02:39', 50); w.push('2026-12-27T02:39', 50);
+  assert.deepStrictEqual(w.list().map((t) => [t.date, t.bankDate, t.amount, t.metroGuess]), [['2026-12-26T17:12', '2026-12-27T02:39', 50, true]]);
+  for (let i = 0; i < 2; i++) w.email('m', [['2026-12-27T02:39', 50, MRT]]);
+  assert.deepStrictEqual(w.list().map((t) => [t.date, t.card, t.merged, t.metroGuess]), [['2026-12-26T17:12', '0564', true, undefined]]);
+  const r = w.statement([{ date: '2026-12-27', amount: 50, merchant: MRT, card: '0564' }], false);
+  assert.deepStrictEqual([r.rows[0].status, r.rows[0].diff, w.list().length], ['matched', 0, 1]);
+});
+test('沒有感應紀錄 → 23:59；跨月、過午夜出站也記前一天；白天的時間不動', () => {
+  const w = metroWorld(null, KW);
+  w.push('2027-01-01T02:12', 60);
+  assert.strictEqual(w.list()[0].date, '2026-12-31T23:59');
+  const f = (d, at) => plain(ctx.metroRideFields(d, { a: { at } }));
+  assert.strictEqual(f('2026-12-27T02:39', '2026-12-27T00:20').date, '2026-12-26T23:59');
+  assert.strictEqual(f('2026-12-27T02:39', '2026-12-25T18:00').date, '2026-12-26T23:59');
+  assert.deepStrictEqual(f('2026-12-27T14:39', '2026-12-26T18:00'), {});
+});
+test('猜錯了（信、Apple Pay 說不是捷運）→ 日期改回銀行寫的，不會多一筆', () => {
+  const w = metroWorld(null, KW);
+  w.push('2026-12-27T02:40', 85);
+  w.email('m', [['2026-12-27T02:40', 85, '統一超商測試店', '生活繳費/外送/電商<br>行動支付']]);
+  assert.deepStrictEqual(w.list().map((t) => [t.date, t.bankDate, t.merchant]), [['2026-12-27T02:40', undefined, '統一超商測試店']]);
+  const x = metroWorld(null, KW);
+  x.push('2026-12-27T02:40', 85); x.shop('2026-12-27T02:41', 'Bar', 'NT$85');
+  assert.deepStrictEqual(x.list().map((t) => [t.date, t.bankDate, t.merchant]), [['2026-12-27T02:40', undefined, 'Bar']]);
+});
+test('沒收到通知：直接用信、用帳單記的捷運也記前一天', () => {
+  const w = metroWorld(null, KW);
+  w.email('m', [['2026-12-27T02:39', 50, MRT]]);
+  assert.deepStrictEqual(w.list().map((t) => [t.date, t.bankDate]), [['2026-12-26T23:59', '2026-12-27T02:39']]);
+  assert.match(w.push('2026-12-27T02:39', 50), /沒有重複/);
+  const s = metroWorld(null, KW);
+  const rows = [{ date: '2026-12-27', amount: 50, merchant: MRT, card: '0564' }, { date: '2026-12-27', amount: 90, merchant: '一般店', card: '0564' }];
+  s.statement(rows, false); s.statement(rows, false);
+  assert.deepStrictEqual(s.list().map((t) => t.date), ['2026-12-26T23:59', '2026-12-27T12:00']);
+});
+test('3 點多入帳、當下沒猜 → 信確認是捷運後記前一天', () => {
+  const w = metroWorld(null, KW);
+  w.push('2026-12-27T03:05', 50);
+  assert.strictEqual(w.list()[0].date, '2026-12-27T03:05');
+  w.email('m', [['2026-12-27T03:05', 50, MRT]]);
+  assert.deepStrictEqual(w.list().map((t) => [t.date, t.bankDate, t.merchant]), [['2026-12-26T23:59', '2026-12-27T03:05', MRT]]);
+});
+test('連續兩天同金額 → 各記各的，信和帳單都不會配錯、多記', () => {
+  const w = metroWorld(null, KW);
+  w.push('2026-12-26T02:12', 60); w.push('2026-12-27T02:12', 60);
+  w.email('m', [['2026-12-26T02:12', 60, MRT]]); w.email('n', [['2026-12-27T02:12', 60, MRT]]);
+  const r = w.statement(['26', '27'].map((d) => ({ date: `2026-12-${d}`, amount: 60, merchant: MRT, card: '0564' })), false);
+  assert.deepStrictEqual([w.list().map((t) => t.date), r.rows.map((x) => x.diff)], [['2026-12-25T23:59', '2026-12-26T23:59'], [0, 0]]);
+});
+
 console.log(`\n${passed} 通過，${failed} 失敗`);
 process.exit(failed ? 1 : 0);

@@ -9,6 +9,9 @@ function minutesOf(s) {
   return Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5]) / 60000;
 }
 
+/** 銀行寫的時間：捷運改記到搭車那天時，原本的入帳時間留在 bankDate（v23），跟通知信、帳單比對都用這個 */
+const bankDateOf = (t) => (t && t.bankDate) || (t && t.date) || '';
+
 /** 時間字串加減分鐘（跨日、跨月、跨年都正確） */
 function shiftMinutes(s, delta) {
   const t = minutesOf(s);
@@ -36,7 +39,7 @@ function findMergeCandidate(target, candidates, wantSource, windowMin, usedIds) 
     if (usedIds && usedIds[c.id]) continue;
     if (!c.card || c.card === 'unknown' || String(c.card) !== String(target.card)) continue;
     if (Math.round(Number(c.amount)) !== Math.round(Number(target.amount))) continue;
-    const gap = Math.abs(minutesOf(c.date) - t);
+    const gap = Math.abs(minutesOf(bankDateOf(c)) - t);
     if (!(gap <= windowMin)) continue;
     if (gap < bestGap) {
       best = c;

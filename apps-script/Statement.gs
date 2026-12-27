@@ -116,7 +116,7 @@ function matchStatementRows(rows, existing, claimed) {
       let bestDiff = Infinity;
       pool.forEach((t) => {
         if (used[t.id] || !statementCardMatch_(t.card, o.row.card) || Math.round(Number(t.amount)) !== want) return;
-        const diff = Math.abs(dayNum_(String(t.date).slice(0, 10)) - dayNum_(o.row.date));
+        const diff = Math.abs(dayNum_(bankDateOf(t).slice(0, 10)) - dayNum_(o.row.date));
         if (diff <= maxDiff && diff < bestDiff) {
           best = t;
           bestDiff = diff;

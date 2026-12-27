@@ -154,7 +154,7 @@ function findPushMatch_(txn, candidates, sources, windowMin, usedIds) {
     if (usedIds && usedIds[c.id]) return;
     if (cards.indexOf(String(c.card)) < 0) return;
     if (Math.round(Number(c.amount)) !== Math.round(Number(txn.amount))) return;
-    const gap = Math.abs(minutesOf(c.date) - t);
+    const gap = Math.abs(minutesOf(bankDateOf(c)) - t);
     if (!(gap <= windowMin) || gap >= bestGap) return;
     best = c;
     bestGap = gap;
@@ -199,6 +199,7 @@ function pushNamePatch(pushTxn, bankName, name, category) {
   if (guessKept && pushTxn.category === '交通' && pushTxn.catManual !== true) {
     if (!isMetroMerchant(bankName)) patch.category = category || '其他';
   } else if (canReclassify(pushTxn) && category && category !== '其他') patch.category = category;
+  if (guessed && !isMetroMerchant(bankName)) Object.assign(patch, bankDateRestore(pushTxn)); // v23：不是捷運 → 日期改回銀行寫的
   return patch;
 }
 
@@ -241,6 +242,7 @@ function mergePatchPushToApplePay(pushTxn, applePayTxn, reclassified) {
   };
   if (pushTxn.metroGuess === true) {
     patch.metroGuess = null; // 有 Apple Pay 店名 → 不是捷運
+    Object.assign(patch, bankDateRestore(pushTxn));
     if (pushTxn.category === '交通' && pushTxn.catManual !== true) patch.category = reclassified || '其他';
   }
   if (canReclassify(pushTxn) && reclassified && reclassified !== '其他') patch.category = reclassified;
@@ -268,7 +270,7 @@ function findPushForApplePay(apTxn, candidates) {
     if (!c || c.source !== 'push' || c.merged === true) return;
     if (cards.indexOf(String(c.card)) < 0) return;
     if (Math.round(Number(c.amount)) !== Math.round(Number(apTxn.amount))) return;
-    const gap = Math.abs(minutesOf(c.date) - t);
+    const gap = Math.abs(minutesOf(bankDateOf(c)) - t);
     if (!(gap <= PUSH_SAME_MIN) || gap >= bestGap) return;
     best = c;
     bestGap = gap;

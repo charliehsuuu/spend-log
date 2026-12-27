@@ -167,6 +167,8 @@ function processMessage_(id, ctx) {
       const c = classifyTxn(row.merchant, row.storeType, ctx.userRules);
       if (c.unknownStoreType) ctx.unknownTypes[toFirebaseKey(row.storeType)] = true;
       const patch = mergePatchForPush(ps, row, id, c.category);
+      // v23：通知當下沒猜到是捷運（例：3 點多入帳），信確認是捷運 → 日期改記前一天
+      if (isMetroMerchant(row.merchant) && !ps.bankDate) Object.assign(patch, metroRideFields(ps.date, metroTaps_(ctx)));
       Object.keys(patch).forEach((k) => { updates[`txns/${ps.id}/${k}`] = patch[k]; });
       updates[`meta/mergedEmailRows/${txnId}`] = ps.id;
       ctx.stats.merged++;
@@ -189,7 +191,7 @@ function processMessage_(id, ctx) {
     ctx.stats.classifiedBy[c.by] = (ctx.stats.classifiedBy[c.by] || 0) + 1;
     if (c.unknownStoreType) ctx.unknownTypes[toFirebaseKey(row.storeType)] = true;
     created++;
-    updates[`txns/${txnId}`] = {
+    updates[`txns/${txnId}`] = Object.assign({
       date: row.date,
       amount: row.amount,
       merchant: row.merchant,
@@ -203,7 +205,7 @@ function processMessage_(id, ctx) {
       emailMsgId: id,
       merged: false,
       createdAt: { '.sv': 'timestamp' },
-    };
+    }, isMetroMerchant(row.merchant) ? metroRideFields(row.date, metroTaps_(ctx)) : {}); // v23：捷運記前一天
   });
 
   if (!ctx.dryRun) {
@@ -211,6 +213,13 @@ function processMessage_(id, ctx) {
     addLabel_(id, ctx.labelIds.done);
   }
   ctx.stats.imported += created;
+}
+
+/** 沒有店名的感應紀錄（v23：捷運搭車時間用）；同一輪只讀一次 */
+function metroTaps_(ctx) {
+  if (ctx.dryRun) return null;
+  if (ctx.metroTaps === undefined) ctx.metroTaps = fbGet_(`users/${ctx.uid}/meta/noMerchantTaps`);
+  return ctx.metroTaps;
 }
 
 /** 找出 text/html 部分並依 charset 解碼（中信的信是 Big5） */

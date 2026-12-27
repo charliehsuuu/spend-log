@@ -93,14 +93,43 @@ function metroPushMatch(txn, candidates) {
 }
 
 /**
+ * v23（2026/12/27 Charlie：「記錄清楚正確的消費日期」）：中信的捷運入帳是前一天的車資，隔天凌晨才請款
+ * → 日期改記前一天，時間用那天最後一次感應，沒有感應紀錄（或過了午夜才出站）記 23:59。
+ * 銀行寫的時間留在 bankDate，之後跟通知信、帳單比對用（bankDateOf）。
+ * 不是凌晨 0～6 點的不動，回 {}。
+ * @param {string} postedAt  銀行寫的時間
+ * @param {Object|null} taps /meta/noMerchantTaps
+ * @return {{date: string, bankDate: string}|{}}
+ */
+function metroRideFields(postedAt, taps) {
+  if (!(Number(String(postedAt).slice(11, 13)) < 6)) return {};
+  const day = shiftMinutes(postedAt, -24 * 60).slice(0, 10);
+  const end = `${day}T23:59`;
+  const last = Object.keys(taps || {}).map((k) => String((taps[k] && taps[k].at) || ''))
+    .filter((at) => at >= `${day}T04:00` && at <= postedAt).sort().pop();
+  return { date: last && last < end ? last : end, bankDate: postedAt };
+}
+
+/** v23：帳單上的捷運（只有日期，也是入帳日）→ 記前一天 */
+function metroStatementFields(day, taps) {
+  return Object.assign(metroRideFields(`${day}T03:00`, taps), { bankDate: `${day}T12:00` });
+}
+
+/** v23：猜錯了、其實不是捷運 → 日期改回銀行寫的 */
+function bankDateRestore(txn) {
+  return txn.bankDate ? { date: txn.bankDate, bankDate: null } : {};
+}
+
+/**
  * v19（2026/12/24 Charlie）：凌晨 2 點多的中信刷卡通知沒有店名，但幾乎一定是捷運合成一筆的入帳
  * （9～11 月通知信 02:00～02:59 的 12 筆全部是捷運）→ 當下就記「台北捷運・交通」，metroGuess: true。
  * 隔天通知信來再確認：不是捷運就改成銀行的店名、分類（pushNamePatch）。
+ * v23：日期記前一天（metroRideFields）。
  * @return {Object} 要蓋上去的欄位；不是這種通知回 {}
  */
-function metroGuessFields(txn) {
+function metroGuessFields(txn, taps) {
   if (txn.card !== 'ctbc' || txn.merchant || String(txn.date).slice(11, 13) !== '02') return {};
-  return { merchant: METRO_NAME, category: '交通', metroGuess: true };
+  return Object.assign({ merchant: METRO_NAME, category: '交通', metroGuess: true }, metroRideFields(txn.date, taps));
 }
 
 /**
